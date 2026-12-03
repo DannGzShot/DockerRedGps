@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+
+import argparse
+import configparser
+import ipaddress
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def destination(value):
+    value = str(value).strip()
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        if re.fullmatch(r"(?=.{1,253}\.?$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}\.?", value):
+            return value.lower()
+        return None
+    if address.version == 4 and not (
+        address.is_unspecified or address.is_loopback or address.is_link_local
+        or address.is_multicast or address.is_reserved
+    ):
+        return f"{address}/32"
+    return None
+
+
+def server_routes(data):
+    routes = set()
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key in {"Ip", "IpPrivada"} and isinstance(value, str):
+                route = destination(value)
+                if route:
+                    routes.add(route)
+            elif isinstance(value, (dict, list)):
+                routes.update(server_routes(value))
+    elif isinstance(data, list):
+        for value in data:
+            routes.update(server_routes(value))
+    return routes
+
+
+def discover(sources, covered=()):
+    routes = set()
+    for source in sources:
+        path = Path(source)
+        if not path.exists():
+            print(f"No existe {path}; actualiza la configuración de QA.", file=sys.stderr)
+            continue
+        files = sorted(path.glob("cache_servers*.json")) if path.is_dir() else [path]
+        for file in files:
+            if file.name == "cache_servers_REGION_DATACENTER.json":
+                continue
+            try:
+                text = file.read_text()
+                if file.suffix == ".json":
+                    routes.update(server_routes(json.loads(text)))
+                else:
+                    config = configparser.ConfigParser(interpolation=None)
+                    config.read_string("[DEFAULT]\n" + text)
+                    for section in [config.default_section] + config.sections():
+                        for key, value in config[section].items():
+                            if key.lower() in {"host", "hostname", "server"}:
+                                route = destination(value.strip().strip("\"'"))
+                                if route:
+                                    routes.add(route)
+            except (OSError, ValueError, configparser.Error) as error:
+                raise ValueError(f"No se pueden leer rutas de {file} ({type(error).__name__}).") from None
+    return sorted(
+        route for route in routes
+        if "/" not in route or not any(ipaddress.ip_network(route).subnet_of(network) for network in covered if network.version == 4)
+    )
+
+
+def ssh_settings(remote, config):
+    command = ["ssh", "-F", config, "-G"]
+    match = re.fullmatch(r"(.+):(\d+)", remote)
+    if match:
+        remote, port = match.groups()
+        command += ["-p", port]
+    result = subprocess.run(command + [remote], capture_output=True, text=True, check=True)
+    return dict(line.split(None, 1) for line in result.stdout.splitlines() if " " in line)
+
+
+def jump_excludes(remote, config, seen=None):
+    seen = set() if seen is None else seen
+    if remote in seen:
+        raise ValueError("Hay un ciclo en los saltos SSH.")
+    seen = seen | {remote}
+    settings = ssh_settings(remote, config)
+    excludes = set()
+    for jump in settings.get("proxyjump", "none").split(","):
+        if jump == "none":
+            continue
+        jump_settings = ssh_settings(jump, config)
+        host = jump_settings["hostname"]
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        excludes.add(f"{host}:{jump_settings['port']}")
+        excludes.update(jump_excludes(jump, config, seen))
+    return sorted(excludes)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    routes = commands.add_parser("routes")
+    routes.add_argument("--covered", action="append", type=ipaddress.ip_network, default=[])
+    routes.add_argument("sources", nargs="+")
+    jumps = commands.add_parser("jumps")
+    jumps.add_argument("--config", required=True)
+    jumps.add_argument("--remote", required=True)
+    args = parser.parse_args()
+    try:
+        values = discover(args.sources, args.covered) if args.command == "routes" else jump_excludes(args.remote, args.config)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    print(" ".join(values))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

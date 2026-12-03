@@ -10,30 +10,17 @@ x-local-logging: &local-logging
 
 services:
   web:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      network: host
-      args:
-        UID: ${UID:-1000}
-        GID: ${GID:-1000}
-    image: redgps-local-php:7.3
+    image: nginx:alpine
     container_name: redgps_web
     restart: unless-stopped
     network_mode: host
     logging: *local-logging
-    command: apache2-foreground
     depends_on:
       - dev_web
       - qa_web
     volumes:
-      - ./:/home/git/repositorios
-      - ./docker/var-cache:/var/cache
-      - ./docker/runtime/template_c/gateway:/var/www/html/web/template_c
-      - ./docker/apache/redgps.gateway.conf:/etc/apache2/sites-available/redgps.local.conf:ro
-      - ./docker/apache/ports.gateway.conf:/etc/apache2/ports.conf:ro
+      - ./docker/nginx/redgps.gateway.conf:/etc/nginx/conf.d/default.conf:ro
       - ./docker/apache/certs:/etc/ssl/localcerts:ro
-      - ./docker/php/php.ini:/usr/local/etc/php/conf.d/99-local.ini:ro
 
   dev_web:
     image: redgps-local-php:7.3
