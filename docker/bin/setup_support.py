@@ -1,10 +1,15 @@
+import codecs
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
+import termios
+import time
 from datetime import datetime
 
 
@@ -12,6 +17,99 @@ QA_CONNECTION = {"hostname": "10.124.0.202", "port": "6611", "proxyjump": "enlac
 QA_JUMP = {"hostname": "143.110.158.101", "port": "6611"}
 LOCAL_HOSTS = [f"{env}.{app}.local" for env in ("dev", "qa") for app in ("redgps", "reportes", "partners")]
 APP_REPOSITORIES = {"redgps": "plataformas", "partners": "plataformas", "reportes": "plataformas", "atomic": "plataformas", "commons": "consola"}
+
+
+@contextmanager
+def preserve_terminal():
+    terminal = None
+    settings = None
+    try:
+        terminal = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+        settings = termios.tcgetattr(terminal)
+    except (OSError, termios.error):
+        pass
+    try:
+        yield
+    finally:
+        if terminal is not None:
+            try:
+                if settings is not None:
+                    termios.tcsetattr(terminal, termios.TCSANOW, settings)
+            except (OSError, termios.error):
+                pass
+            finally:
+                os.close(terminal)
+
+
+def run_setup_command(cmd, *, cwd, timeout, input_text=None, on_output=None, on_wait=None, isolated=False, progress_interval=15):
+    started = time.monotonic()
+    next_report = started + progress_interval
+    offsets = [0, 0]
+    decoders = [codecs.getincrementaldecoder("utf-8")(errors="replace") for _ in offsets]
+
+    def publish(output, final=False):
+        if on_output is not None:
+            for index, content in enumerate(output):
+                content = content or b""
+                text = decoders[index].decode(content[offsets[index]:], final=final)
+                offsets[index] = len(content)
+                if text:
+                    on_output(text)
+
+    with preserve_terminal():
+        try:
+            process = subprocess.Popen(
+                list(cmd), cwd=cwd, stdin=subprocess.PIPE if input_text is not None else None,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=isolated,
+                env={**os.environ, "BUILDKIT_PROGRESS": "plain", "COMPOSE_ANSI": "never", "COMPOSE_PROGRESS": "plain", "PYTHONUNBUFFERED": "1"},
+            )
+        except FileNotFoundError:
+            return subprocess.CompletedProcess(list(cmd), 127, "", "command not found")
+
+        def stop():
+            def send(sig):
+                try:
+                    if isolated:
+                        os.killpg(process.pid, sig)
+                    else:
+                        process.send_signal(sig)
+                except ProcessLookupError:
+                    pass
+            send(signal.SIGTERM)
+            try:
+                output = process.communicate(timeout=2)
+            except subprocess.TimeoutExpired as error:
+                output = (error.output, error.stderr)
+            finally:
+                send(signal.SIGKILL)
+            try:
+                return process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                return output
+
+        pending_input = input_text.encode() if input_text is not None else None
+        try:
+            while True:
+                remaining = timeout - (time.monotonic() - started)
+                if remaining <= 0:
+                    output = stop()
+                    publish(output, final=True)
+                    reason = f"Tiempo limite agotado tras {timeout} s."
+                    return subprocess.CompletedProcess(list(cmd), 124, (output[0] or b"").decode(errors="replace"), (output[1] or b"").decode(errors="replace") + "\n" + reason)
+                try:
+                    output = process.communicate(input=pending_input, timeout=min(0.25 if on_output else progress_interval, remaining))
+                    publish(output, final=True)
+                    return subprocess.CompletedProcess(list(cmd), process.returncode, *(content.decode(errors="replace") for content in output))
+                except subprocess.TimeoutExpired as error:
+                    pending_input = None
+                    publish((error.output, error.stderr))
+                    now = time.monotonic()
+                    if on_wait is not None and now >= next_report:
+                        on_wait(int(now - started))
+                        next_report = now + progress_interval
+        except BaseException:
+            stop()
+            raise
 
 
 def ssh_profile(config, alias):

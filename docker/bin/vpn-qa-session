@@ -7,6 +7,11 @@ import shlex
 import signal
 import subprocess
 import time
+import sys
+
+sys.dont_write_bytecode = True
+
+from setup_support import preserve_terminal
 
 
 def session(pidfile):
@@ -59,8 +64,22 @@ def main():
         args.pidfile.parent.mkdir(parents=True, exist_ok=True)
         args.pidfile.unlink(missing_ok=True)
         privileged = Path(__file__).resolve().with_name("privileged")
-        subprocess.run([str(privileged), "true"], check=True)
-        subprocess.run(command + ["--daemon", "--pidfile", str(args.pidfile)], check=True)
+        print("Autorizando las reglas de VPN; revisa el diálogo o la solicitud de sudo (límite: 60 s).", flush=True)
+        with preserve_terminal():
+            subprocess.run([str(privileged), "true"], check=True, timeout=60)
+        print("Conectando la VPN de QA por SSH (límite: 90 s).", flush=True)
+        with preserve_terminal():
+            subprocess.run(command + ["--daemon", "--pidfile", str(args.pidfile)], check=True, timeout=90)
+        deadline = time.monotonic() + 10
+        pid = None
+        while time.monotonic() < deadline:
+            if args.pidfile.exists() and args.pidfile.read_text().strip():
+                pid = session(args.pidfile)
+                if pid is not None:
+                    break
+            time.sleep(0.1)
+        if pid is None:
+            raise ValueError("sshuttle terminó sin dejar una sesión activa; revisa la conexión SSH y los registros de sshuttle.")
         print("VPN activa en segundo plano. Para detenerla: make vpn-qa-stop")
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as error:

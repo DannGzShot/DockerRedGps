@@ -68,6 +68,7 @@ services:
     command: apache2-foreground
     environment:
       REDGPS_LOCAL_HISTORY_ROUTE_RESOLVER: "1"
+      REDGPS_LOCAL_GOOGLE_MAPS_API_KEY: ${REDGPS_LOCAL_GOOGLE_MAPS_API_KEY:-}
     volumes:
       - ./:/home/git/repositorios
       - ./qa/redgps:/var/www/html/web/redgps

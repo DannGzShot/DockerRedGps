@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True
 from setup_support import (
     APP_REPOSITORIES, QA_CONNECTION, QA_JUMP, has_ssh_alias, migrate_qa_config,
     missing_hosts, repair_hosts, prepend_ssh_host, save_ssh_config, ssh_profile,
+    run_setup_command,
 )
 
 
@@ -254,24 +255,39 @@ class Wizard:
         *,
         input_text: Optional[str] = None,
         timeout: int = 60,
+        stream_output: bool = False,
+        isolated: bool = False,
     ) -> subprocess.CompletedProcess:
-        try:
-            return subprocess.run(
-                list(cmd),
-                input=input_text,
-                cwd=str(self.root),
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=timeout,
-                check=False,
-            )
-        except FileNotFoundError:
-            return subprocess.CompletedProcess(list(cmd), 127, "", "command not found")
-        except subprocess.TimeoutExpired as exc:
-            stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout or ""
-            stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr or "timeout"
-            return subprocess.CompletedProcess(list(cmd), 124, stdout, stderr)
+        label = " ".join(cmd[:3] if cmd[0] == "make" else cmd[:2])
+        if stream_output:
+            self.info(f"Ejecutando {' '.join(cmd[:3])}; salida en vivo y límite de {timeout} s.")
+
+        line_open = False
+
+        def output(text):
+            nonlocal line_open
+            sys.stdout.write(text)
+            sys.stdout.flush()
+            line_open = not text.endswith(("\n", "\r"))
+
+        def progress(elapsed):
+            nonlocal line_open
+            if line_open:
+                self.say()
+                line_open = False
+            self.info(f"{label} sigue en ejecución: {elapsed} s transcurridos; límite {timeout} s.")
+
+        result = run_setup_command(
+            cmd, cwd=str(self.root), input_text=input_text, timeout=timeout,
+            on_output=output if stream_output else None,
+            on_wait=progress,
+            isolated=isolated,
+        )
+        if line_open:
+            self.say()
+        if result.returncode == 124:
+            self.warn(f"{label} alcanzó el límite de {timeout} s; se canceló el comando local. Revisa su salida antes de reintentar.")
+        return result
 
     def ask(self, prompt: str, default: bool = False) -> bool:
         if self.args.dry_run or self.args.doctor_only:
@@ -488,18 +504,15 @@ class Wizard:
         target: str,
         *,
         needs_sudo: bool = False,
-        show_output: bool = False,
         timeout: int = 180,
     ) -> bool:
-        cmd = ["make", target]
+        cmd = ["make", "--no-print-directory", target]
         if needs_sudo and self.args.skip_sudo:
             self.warn(f"Se requiere sudo para make {target}; omitido por --skip-sudo.")
             return False
-        result = self.run(cmd, timeout=max(timeout, 900) if target in {"install-tools", "install-docker"} else timeout)
+        result = self.run(cmd, timeout=max(timeout, 900) if target in {"install-tools", "install-docker"} else timeout, stream_output=True, isolated=target in {"build", "up"})
         if result.returncode == 0:
             self.action(f"Ejecutado: make {target}")
-            if show_output:
-                self.emit_output_tail(result.stdout, result.stderr, limit=18)
             return True
         else:
             output = result.stdout + "\n" + result.stderr
@@ -555,11 +568,11 @@ class Wizard:
             self.warn("Falta sshuttle. Ejecuta make install-tools.")
 
         if missing_aux and self.ask("Instalar herramientas auxiliares con make install-tools?"):
-            self.run_make("install-tools", needs_sudo=(self.system == "Linux"), show_output=True)
+            self.run_make("install-tools", needs_sudo=(self.system == "Linux"))
 
         if not self.command_exists("docker"):
             if self.system == "Linux" and self.command_exists("apt-get") and self.ask("Instalar Docker y Compose desde los paquetes de tu distribución?"):
-                self.run_make("install-docker", needs_sudo=True, show_output=True)
+                self.run_make("install-docker", needs_sudo=True)
             if not self.command_exists("docker"):
                 self.fail("Docker no está instalado; instala Docker y Compose antes de levantar el entorno.")
                 return
@@ -580,7 +593,7 @@ class Wizard:
         else:
             self.warn("Docker Compose v2 no esta disponible.")
             if self.system == "Linux" and self.command_exists("apt-get") and self.ask("Instalar el complemento Compose v2 con make install-docker?"):
-                self.run_make("install-docker", needs_sudo=True, show_output=True)
+                self.run_make("install-docker", needs_sudo=True)
         if self.system == "Darwin":
             self.info("Este Compose requiere Docker Desktop con Settings > Resources > Network > Enable host networking activado.")
 
@@ -636,7 +649,8 @@ class Wizard:
                         continue
                     if self.ask(f"Clonar {environment}/{name} desde GitLab en la rama {environment}?"):
                         target.parent.mkdir(parents=True, exist_ok=True)
-                        result = self.run(["git", "clone", "--branch", environment, "--single-branch", f"{base}/{group}/{name}.git", str(target)], timeout=300)
+                        self.info("La descarga del repositorio puede tardar varios minutos según su tamaño y la conexión.")
+                        result = self.run(["git", "clone", "--progress", "--branch", environment, "--single-branch", f"{base}/{group}/{name}.git", str(target)], timeout=300, stream_output=True, isolated=True)
                         if result.returncode:
                             self.warn(f"No se pudo clonar {environment}/{name}: {last_line(result.stderr)}")
                         else:
@@ -818,7 +832,7 @@ class Wizard:
                     if self.args.skip_sudo:
                         self.info("Ejecuta make install-tools y make certs-install-linux cuando puedas usar sudo.")
                     elif self.ask("Instalar herramientas con make install-tools?"):
-                        self.run_make("install-tools", needs_sudo=True, show_output=True)
+                        self.run_make("install-tools", needs_sudo=True)
                         if self.command_exists("certutil"):
                             self.resolve_warning(warning)
                             if self.ask("Instalar CA en sistema y NSS con make certs-install-linux?"):
@@ -1248,15 +1262,20 @@ class Wizard:
             return
 
         running = self.run(["docker", "compose", "ps", "--status", "running", "--services"], timeout=20)
+        if running.returncode:
+            self.fail(f"No se pudo consultar el estado de Docker: {last_line(running.stderr or running.stdout)}")
+            return
         if {"dev_web", "qa_web"}.issubset(set(running.stdout.split())):
             self.check_container_aliases()
         if not {"web", "dev_web", "qa_web"}.issubset(set(running.stdout.split())):
-            if self.ask("Construir y levantar los servicios locales que faltan con make build?"):
-                self.run_make("build", show_output=True, timeout=1200)
+            if not self.start_local_services():
+                return
         elif self.backend_recreate_needed and self.ask("Recrear los contenedores para aplicar Redis y los alias internos actualizados?"):
-            result = self.run(["docker", "compose", "up", "-d", "--force-recreate", "dev_web", "qa_web", "web"], timeout=180)
+            result = self.run(["docker", "compose", "up", "-d", "--no-build", "--force-recreate", "dev_web", "qa_web", "web"], timeout=180, stream_output=True, isolated=True)
             if result.returncode:
                 self.fail("No se pudieron recrear los contenedores para aplicar Redis y los alias internos de QA.")
+                self.report_gateway_failure()
+                return
             else:
                 self.action("Contenedores recreados para usar Redis y los alias internos actuales de QA")
         gateway_ready = self.wait_for_gateway()
@@ -1381,6 +1400,45 @@ class Wizard:
             else:
                 self.warn("No pude probar https://qa.redgps.local:8001/login")
 
+    def start_local_services(self) -> bool:
+        result = self.run(["docker", "compose", "config", "--format", "json"])
+        try:
+            if result.returncode:
+                raise ValueError(last_line(result.stderr or result.stdout))
+            services = json.loads(result.stdout)["services"]
+            images = {services[name]["image"] for name in ("dev_web", "qa_web")}
+        except (ValueError, KeyError, TypeError) as error:
+            self.fail(f"No se pudieron identificar las imágenes de las aplicaciones: {error}")
+            return False
+        missing = []
+        for image in sorted(images):
+            inspected = self.run(["docker", "image", "inspect", image], timeout=20)
+            if inspected.returncode:
+                if "no such image" not in inspected.stderr.lower() + inspected.stdout.lower():
+                    self.fail(f"No se pudo comprobar la imagen {image}: {last_line(inspected.stderr or inspected.stdout)}")
+                    return False
+                missing.append(image)
+        if missing:
+            self.info("Faltan imágenes locales: " + ", ".join(missing))
+            self.info("La primera construcción descarga dependencias y compila PHP; puede tardar varios minutos. Límite: 30 minutos; se mostrará la salida y el tiempo transcurrido.")
+            if not self.ask("Construir las imágenes que faltan y levantar los servicios con make build?"):
+                self.warn("Faltan servicios locales; ejecuta make doctor-qa para construirlos y arrancarlos.")
+                return False
+            success = self.run_make("build", timeout=1800)
+        else:
+            self.info("La imagen PHP ya está instalada; el arranque la reutilizará. Solo se descargará Nginx si falta su imagen (límite: 5 minutos).")
+            if not self.ask("Levantar los servicios que faltan usando las imágenes existentes?"):
+                self.warn("Faltan servicios locales; ejecuta make doctor-qa para arrancarlos.")
+                return False
+            result = self.run(["docker", "compose", "up", "-d", "--no-build"], timeout=300, stream_output=True, isolated=True)
+            success = result.returncode == 0
+            if success:
+                self.action("Servicios locales levantados usando la imagen PHP existente")
+        if not success:
+            self.fail("No se pudieron levantar los servicios locales; revisa el error mostrado arriba. No se considera completada la instalación.")
+            self.report_gateway_failure()
+        return success
+
     def check_container_aliases(self) -> None:
         path = self.rel("docker-compose.override.yml")
         if not path.is_file():
@@ -1407,10 +1465,10 @@ class Wizard:
             self.fail("Falta docker/nginx/redgps.gateway.conf; recupera la configuración desde este repositorio.")
             return False
         if not self.command_exists("curl"):
-            if not self.ask("Instalar curl con make install-tools para comprobar HTTPS?") or not self.run_make("install-tools", needs_sudo=(self.system == "Linux"), show_output=True) or not self.command_exists("curl"):
+            if not self.ask("Instalar curl con make install-tools para comprobar HTTPS?") or not self.run_make("install-tools", needs_sudo=(self.system == "Linux")) or not self.command_exists("curl"):
                 self.fail("Falta curl para verificar que el gateway atienda HTTPS.")
                 return False
-        self.info("Esperando que el gateway cargue su configuración y atienda HTTPS.")
+        self.info(f"Esperando que el gateway cargue su configuración y atienda HTTPS (hasta {timeout} s).")
         deadline = time.monotonic() + timeout
         read_only = self.args.dry_run or self.args.doctor_only
         reloaded = read_only
@@ -1932,7 +1990,7 @@ echo json_encode(array(
             self.warn("No hay un túnel de QA activo ni acceso SSH verificado.")
             return
         if self.ask("Iniciar la VPN de QA en segundo plano para usar y comprobar la aplicación?"):
-            self.run_make("vpn-qa-start", needs_sudo=True, show_output=True)
+            self.run_make("vpn-qa-start", needs_sudo=True)
 
 
 def walk_limited(start: Path, limit: int) -> Iterable[Path]:
