@@ -46,7 +46,7 @@ export QA_SSH_USER QA_SSH_IDENTITY QA_SSH_HOST QA_SSH_PORT QA_SSH_PROXYJUMP QA_S
 	logs-qa logs-qa-apache logs-qa-php logs-qa-cli logs-qa-full logs-qa-fatal \
 	logs-gateway logs-master logs-master-apache logs-master-php logs-master-cli logs-master-full \
 	logs-clear logs-clear-dev logs-clear-qa logs-clear-gateway logs-clear-master \
-	certs certs-install certs-install-linux certs-install-mac redis-config-qa hosts-config-qa cache-servers-qa cache-autoload-qa setup-qa vpn-qa vpn-qa-start vpn-qa-stop
+	certs certs-install certs-install-linux certs-install-mac redis-config-qa maps-config-qa hosts-config-qa cache-servers-qa cache-autoload-qa setup-qa vpn-qa vpn-qa-start vpn-qa-stop
 
 help:
 	@printf '%s\n' \
@@ -58,6 +58,7 @@ help:
 		'make vpn-qa             Abre el túnel para los servidores de QA.' \
 		'make vpn-qa-stop        Detiene el túnel iniciado por el asistente.' \
 		'make hosts-config-qa    Sincroniza los alias internos de QA para Docker.' \
+		'make maps-config-qa     Aplica la API key de Google Maps de .env en QA.' \
 		'make certs-install      Genera y confía los certificados HTTPS locales.'
 
 git-help:
@@ -218,6 +219,9 @@ certs-install-mac: certs
 
 redis-config-qa: ssh-config-qa
 	$(PYTHON) docker/bin/sync-qa-config redis --config "$(SSH_CONFIG)" --remote "$(SSHUTTLE_REMOTE)" --source "$(REDIS_REMOTE_PATH)" --destination "$(REDIS_LOCAL_PATH)"
+
+maps-config-qa:
+	docker compose up -d --no-deps --force-recreate qa_web
 
 hosts-config-qa: ssh-config-qa
 	$(PYTHON) docker/bin/sync-qa-config hosts --config "$(SSH_CONFIG)" --remote "$(SSHUTTLE_REMOTE)" --source /etc/hosts --destination docker-compose.override.yml
