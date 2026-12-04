@@ -17,6 +17,38 @@ QA_CONNECTION = {"hostname": "10.124.0.202", "port": "6611", "proxyjump": "enlac
 QA_JUMP = {"hostname": "143.110.158.101", "port": "6611"}
 LOCAL_HOSTS = [f"{env}.{app}.local" for env in ("dev", "qa") for app in ("redgps", "reportes", "partners")]
 APP_REPOSITORIES = {"redgps": "plataformas", "partners": "plataformas", "reportes": "plataformas", "atomic": "plataformas", "commons": "consola"}
+LOCAL_TCP_PORTS = {80: "web", 8001: "web", 18080: "web", 18081: "dev_web", 18082: "qa_web"}
+
+
+def parse_port_listeners(text):
+    listeners = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 5 or fields[0] != "LISTEN":
+            continue
+        address, separator, port = fields[3].rpartition(":")
+        if not separator or not port.isdigit() or int(port) not in LOCAL_TCP_PORTS:
+            continue
+        port = int(port)
+        address = address.strip("[]")
+        if LOCAL_TCP_PORTS[port] == "web" and ("v6only:1" in fields or (":" in address and address != "::" and not address.startswith("::ffff:"))):
+            continue
+        inode = re.search(r"\bino:(\d+)", line)
+        cgroup = re.search(r"\bcgroup:(\S+)", line)
+        listeners.append({
+            "port": port, "address": address, "endpoint": fields[3],
+            "processes": [(name, int(pid)) for name, pid in re.findall(r'\("([^"\n]+)",pid=(\d+)', line)],
+            "inode": inode[1] if inode else "", "cgroup": cgroup[1] if cgroup else "",
+        })
+    return listeners
+
+
+def published_tcp_ports(text):
+    ports = set()
+    for match in re.finditer(r":(\d+)(?:-(\d+))?->\d+(?:-\d+)?/tcp\b", text):
+        first, last = int(match[1]), int(match[2] or match[1])
+        ports.update(port for port in LOCAL_TCP_PORTS if first <= port <= last)
+    return ports
 
 
 @contextmanager

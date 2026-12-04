@@ -28,7 +28,7 @@ sys.dont_write_bytecode = True
 from setup_support import (
     APP_REPOSITORIES, QA_CONNECTION, QA_JUMP, has_ssh_alias, migrate_qa_config,
     missing_hosts, repair_hosts, prepend_ssh_host, save_ssh_config, ssh_profile,
-    run_setup_command,
+    run_setup_command, LOCAL_TCP_PORTS, parse_port_listeners, published_tcp_ports,
 )
 
 
@@ -560,6 +560,8 @@ class Wizard:
         missing_aux = [cmd for cmd in ["openssl", "sshuttle", "ssh", "git"] if not self.command_exists(cmd)]
         if self.system == "Linux" and not self.command_exists("certutil"):
             missing_aux.append("certutil")
+        if self.system == "Linux" and not self.command_exists("ss"):
+            missing_aux.append("ss")
         if not (self.command_exists("curl") or self.command_exists("wget")):
             missing_aux.append("curl-o-wget")
         if self.command_exists("sshuttle"):
@@ -1261,6 +1263,10 @@ class Wizard:
             self.warn(f"docker compose config fallo: {last_line(config.stderr or config.stdout)}")
             return
 
+        if not self.check_local_ports():
+            self.info("Se omite el arranque de Docker. Libera los puertos indicados y vuelve a ejecutar make doctor-qa.")
+            return
+
         running = self.run(["docker", "compose", "ps", "--status", "running", "--services"], timeout=20)
         if running.returncode:
             self.fail(f"No se pudo consultar el estado de Docker: {last_line(running.stderr or running.stdout)}")
@@ -1400,6 +1406,117 @@ class Wizard:
             else:
                 self.warn("No pude probar https://qa.redgps.local:8001/login")
 
+    def project_port_owners(self, listeners) -> Dict[str, Dict[str, object]]:
+        result = self.run(["docker", "compose", "ps", "--all", "--format", "json"], timeout=20)
+        if result.returncode:
+            self.info(f"No se pudieron identificar los contenedores de este Compose: {last_line(result.stderr or result.stdout)}")
+            return {}
+        try:
+            try:
+                records = json.loads(result.stdout or "[]")
+                records = records if isinstance(records, list) else [records]
+            except ValueError:
+                records = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+            owners = {
+                record["Service"]: {"id": record["ID"], "inodes": set()}
+                for record in records if record.get("Service") in set(LOCAL_TCP_PORTS.values()) and re.fullmatch(r"[a-f0-9]{12,64}", record.get("ID", ""))
+            }
+        except (ValueError, KeyError, TypeError, AttributeError):
+            self.info("Docker no devolvió un inventario válido para identificar a los propietarios de los puertos.")
+            return {}
+        for service, owner in owners.items():
+            relevant = [listener for listener in listeners if LOCAL_TCP_PORTS[listener["port"]] == service]
+            if relevant and any(owner["id"] not in listener["cgroup"] for listener in relevant):
+                sockets = self.run([
+                    "docker", "exec", owner["id"], "sh", "-c",
+                    'for fd in /proc/[0-9]*/fd/*; do link=$(readlink "$fd" 2>/dev/null) || continue; case "$link" in socket:\\[*\\]) printf "%s\\n" "$link";; esac; done',
+                ], timeout=10)
+                if sockets.returncode == 0:
+                    owner["inodes"] = set(re.findall(r"socket:\[(\d+)\]", sockets.stdout))
+        return owners
+
+    def port_container_inventory(self):
+        containers = []
+        for engine in ("docker", "podman"):
+            if not self.command_exists(engine):
+                continue
+            result = self.run([engine, "ps", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.Ports}}"], timeout=15)
+            if result.returncode:
+                self.info(f"No se pudo consultar {engine} para identificar el contenedor: {last_line(result.stderr or result.stdout)}")
+                continue
+            for line in result.stdout.splitlines():
+                fields = line.split("\t", 2)
+                if len(fields) == 3 and re.fullmatch(r"[a-f0-9]{12,64}", fields[0]):
+                    containers.append({"engine": engine, "id": fields[0], "name": fields[1], "ports": published_tcp_ports(fields[2])})
+        return containers
+
+    def check_local_ports(self, *, report_success: bool = True) -> bool:
+        if self.system != "Linux":
+            self.info("La identificación previa de procesos en puertos está disponible en Linux; las pruebas HTTP comprobarán el gateway.")
+            return True
+        if not self.command_exists("ss"):
+            self.fail("Falta ss para comprobar los puertos locales; ejecuta make install-tools para instalar iproute2.")
+            return False
+        query = ["ss", "-H", "-ltnpe", "( " + " or ".join(f"sport = :{port}" for port in LOCAL_TCP_PORTS) + " )"]
+        result = self.run(query, timeout=10)
+        if result.returncode:
+            self.fail(f"No se pudieron consultar los puertos locales: {last_line(result.stderr or result.stdout)}")
+            return False
+        listeners = parse_port_listeners(result.stdout)
+        owners = self.project_port_owners(listeners) if listeners and self.command_exists("docker") else {}
+
+        def belongs_to_project(listener):
+            owner = owners.get(LOCAL_TCP_PORTS[listener["port"]])
+            return bool(owner and (owner["id"] in listener["cgroup"] or listener["inode"] in owner["inodes"]))
+
+        conflicts = [listener for listener in listeners if not belongs_to_project(listener)]
+        if any(not listener["processes"] for listener in conflicts) and self.uid != 0:
+            if not (self.args.skip_sudo or self.args.doctor_only or self.args.dry_run) and self.ask("Consultar con sudo los nombres y PID ocultos de los procesos que ocupan los puertos?"):
+                detailed = self.run(self.sudo_cmd(query), timeout=60)
+                if detailed.returncode == 0:
+                    listeners = parse_port_listeners(detailed.stdout)
+                    conflicts = [listener for listener in listeners if not belongs_to_project(listener)]
+                else:
+                    self.info("No se pudieron ampliar los datos con sudo; se conserva el diagnóstico sin privilegios.")
+        if not conflicts:
+            if report_success:
+                for port, service in LOCAL_TCP_PORTS.items():
+                    state = f"en uso por {service} de este proyecto" if any(listener["port"] == port for listener in listeners) else "libre"
+                    self.ok(f"Puerto TCP {port}: {state}")
+            return True
+
+        containers = self.port_container_inventory()
+        for port in sorted({listener["port"] for listener in conflicts}):
+            endpoints = [listener for listener in conflicts if listener["port"] == port]
+            matches = [container for container in containers if port in container["ports"] or any(container["id"] in listener["cgroup"] for listener in endpoints)]
+            details = []
+            for listener in endpoints:
+                processes = ", ".join(f"{name} (PID {pid})" for name, pid in listener["processes"])
+                units = re.findall(r"(?:^|/)([^/\s]+\.service)(?=/|$)", listener["cgroup"])
+                owner = processes or ", ".join(units) or "proceso no visible con los permisos actuales"
+                details.append(f'{listener["endpoint"]}: {owner}')
+            related = ", ".join(f'{container["engine"]}/{container["name"]}' for container in matches)
+            self.fail(f"Puerto TCP {port} requerido por {LOCAL_TCP_PORTS[port]} ocupado fuera de ese servicio: " + "; ".join(details) + (f". Contenedores relacionados: {related}" if related else ""))
+            for container in matches:
+                self.info(f'Contenedor {container["engine"]}: {container["name"]} ({container["id"][:12]}), usa o publica TCP {port}.')
+                self.info(f'Si puedes detener ese contenedor, libera su puerto con: {container["engine"]} stop {shlex.quote(container["id"][:12])}')
+            cgroups = " ".join(listener["cgroup"] for listener in endpoints)
+            processes = {name for listener in endpoints for name, _ in listener["processes"]}
+            if "rootlessport" in processes or "libpod" in cgroups:
+                self.info("Se detectó un reenviador rootless o un grupo libpod: revisa los contenedores de Podman. Detener su servicio no garantiza que sus contenedores hayan liberado el puerto.")
+                if not self.command_exists("podman"):
+                    self.info("Podman no está disponible en PATH; el PID indicado permite identificar la instalación que mantiene el reenviador.")
+            if not matches and "docker" in cgroups:
+                self.info("El puerto pertenece a otro contenedor Docker que no aparece en el contexto actual; revisa la instancia de Docker propietaria.")
+            units = set(re.findall(r"(?:^|/)([^/\s]+\.service)(?=/|$)", cgroups))
+            for service in ("apache2", "nginx", "httpd"):
+                if service in processes or f"{service}.service" in units:
+                    self.info(f"Si corresponde al servicio nativo {service}, puedes autorizar su parada con make doctor-qa SETUP_ARGS='--stop-web-service {service}'.")
+            for unit in sorted(units):
+                self.info(f"Unidad systemd asociada al puerto: {unit}")
+        self.info("El diagnóstico conserva los procesos y contenedores ajenos. Después de liberar los puertos, vuelve a ejecutar make doctor-qa.")
+        return False
+
     def start_local_services(self) -> bool:
         result = self.run(["docker", "compose", "config", "--format", "json"])
         try:
@@ -1517,17 +1634,8 @@ class Wizard:
         errors = list(dict.fromkeys(line for line in lines if re.search(r"\[emerg\]|bind\(\)|Address already in use|cannot load certificate|Permission denied", line, re.I)))
         for line in errors[-6:]:
             self.info(line)
-        if any("bind()" in line or "Address already in use" in line for line in errors):
-            self.warn("Nginx no puede ocupar un puerto del gateway porque otro proceso ya lo usa.")
-        if self.system == "Linux" and self.command_exists("ss"):
-            listeners = self.run(["ss", "-H", "-ltnp", "( sport = :80 or sport = :18080 or sport = :8001 )"], timeout=10)
-            for line in listeners.stdout.splitlines()[:8]:
-                self.info(f"Puerto en escucha: {line}")
-        if self.system == "Linux" and self.command_exists("systemctl"):
-            for service in ("apache2", "nginx", "httpd"):
-                active = self.run(["systemctl", "is-active", service], timeout=5)
-                if active.returncode == 0:
-                    self.info(f"Servicio local activo: {service}. Si ocupa un puerto del proyecto, puedes autorizar su parada con make doctor-qa SETUP_ARGS='--stop-web-service {service}'.")
+        if self.check_local_ports(report_success=False) and any("bind()" in line or "Address already in use" in line for line in errors):
+            self.info("Los registros contienen un conflicto de puertos anterior; la revisión actual no detecta procesos ajenos ocupando los puertos del proyecto.")
 
     def stop_web_service(self) -> None:
         service = self.args.stop_web_service
@@ -1962,6 +2070,10 @@ echo json_encode(array(
         if self.args.hosts_only:
             self.check_hosts()
             return self.print_summary()
+        if self.args.ports_only:
+            self.step("Revisando propietarios de los puertos locales")
+            self.check_local_ports()
+            return self.print_summary()
 
         self.check_os_and_tools()
         self.check_env_files()
@@ -2260,6 +2372,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--strict", action="store_true", help="Devuelve codigo 1 si quedan avisos o errores.")
     parser.add_argument("--ssh-only", action="store_true", help="Configura y comprueba únicamente el acceso SSH a QA.")
     parser.add_argument("--hosts-only", action="store_true", help="Configura únicamente los seis hosts locales.")
+    parser.add_argument("--ports-only", action="store_true", help="Solo identifica conflictos en los puertos locales, sin arrancar ni detener servicios.")
     parser.add_argument("--ssh-user", help="Usuario SSH autorizado para QA.")
     parser.add_argument("--ssh-identity", help="Ruta de la llave privada SSH existente.")
     return parser.parse_args(argv)

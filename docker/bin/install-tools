@@ -42,7 +42,7 @@ run_step() {
 install_linux() {
   if have apt-get; then
     local packages=() pair tool package
-    for pair in curl:curl wget:wget openssl:openssl sshuttle:sshuttle python3:python3 ssh:openssh-client git:git certutil:libnss3-tools; do
+    for pair in curl:curl wget:wget openssl:openssl sshuttle:sshuttle python3:python3 ssh:openssh-client git:git certutil:libnss3-tools ss:iproute2; do
       tool="${pair%%:*}"
       package="${pair#*:}"
       have "$tool" || packages+=("$package")
@@ -55,15 +55,15 @@ install_linux() {
       run_step privileged apt-get install -y "${packages[@]}" || base_failed=1
     fi
   elif have dnf; then
-    run_step privileged dnf install -y ca-certificates curl wget openssl sshuttle python3 nss-tools openssh-clients git || base_failed=1
+    run_step privileged dnf install -y ca-certificates curl wget openssl sshuttle python3 nss-tools openssh-clients git iproute || base_failed=1
   elif have yum; then
-    run_step privileged yum install -y ca-certificates curl wget openssl sshuttle python3 nss-tools openssh-clients git || base_failed=1
+    run_step privileged yum install -y ca-certificates curl wget openssl sshuttle python3 nss-tools openssh-clients git iproute || base_failed=1
   elif have zypper; then
-    run_step privileged zypper --non-interactive install ca-certificates curl wget openssl sshuttle python3 mozilla-nss-tools openssh git || base_failed=1
+    run_step privileged zypper --non-interactive install ca-certificates curl wget openssl sshuttle python3 mozilla-nss-tools openssh git iproute2 || base_failed=1
   elif have pacman; then
-    run_step privileged pacman -S --needed ca-certificates curl wget openssl sshuttle python nss openssh git || base_failed=1
+    run_step privileged pacman -S --needed ca-certificates curl wget openssl sshuttle python nss openssh git iproute2 || base_failed=1
   elif have apk; then
-    run_step privileged apk add --no-cache ca-certificates curl wget openssl sshuttle python3 nss-tools openssh-client git || base_failed=1
+    run_step privileged apk add --no-cache ca-certificates curl wget openssl sshuttle python3 nss-tools openssh-client git iproute2 || base_failed=1
   else
     warn "no se detecto un gestor soportado para instalar paquetes base."
     base_failed=1
@@ -102,6 +102,9 @@ missing=""
 for tool in openssl sshuttle ssh git; do
   have "$tool" || missing="$missing $tool"
 done
+if [[ "$system" == "Linux" ]] && ! have ss; then
+  missing="$missing ss"
+fi
 
 if ! have python3; then
   missing="$missing python3"
