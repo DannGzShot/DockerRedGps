@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import json
 import os
@@ -17,8 +18,16 @@ import socket
 import ssl
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+
+sys.dont_write_bytecode = True
+
+from setup_support import (
+    APP_REPOSITORIES, QA_CONNECTION, QA_JUMP, has_ssh_alias, migrate_qa_config,
+    missing_hosts, repair_hosts, prepend_ssh_host, save_ssh_config, ssh_profile,
+)
 
 
 EXPECTED_HOSTS = [
@@ -32,17 +41,16 @@ EXPECTED_HOSTS = [
 
 SSH_REQUIRED_ALIASES = {
     "dev": {
-        "hostname": "137.184.178.190",
+        "hostname": "10.124.0.86",
         "port": "6611",
+        "proxyjump": "enlacesfo3",
     },
     "qa": {
-        "hostname": "164.90.145.86",
-        "port": "6611",
+        **QA_CONNECTION,
     },
 }
 
 APP_REQUIRED_PATHS = [
-    "dataservice",
     "dev/redgps/public/index.php",
     "dev/partners/public/index.php",
     "dev/reportes/public/index.php",
@@ -53,6 +61,12 @@ APP_REQUIRED_PATHS = [
     "qa/reportes/public/index.php",
     "qa/atomic",
     "qa/commons",
+]
+
+DATASERVICE_REQUIRED_PATHS = [
+    "dataservice/_index.php",
+    "dataservice/new_index.php",
+    "dataservice/struct_gw.json",
 ]
 
 APP_OPTIONAL_PATHS = [
@@ -98,6 +112,15 @@ APP_HTACCESS_FILES = [
 ]
 
 DOCKER_DIRS = [
+    "dataservice/empty_data",
+    "dataservice/equipos_json",
+    "dataservice/equipos_json_old",
+    "dataservice/json_last_with_ignition_off",
+    "dataservice/json_last_with_ignition_on",
+    "dataservice/json_last_with_no_speed",
+    "dataservice/json_last_with_speed",
+    "dataservice/logsVelocidad",
+    "dataservice/new_equipos_json",
     "docker/apache/certs",
     "docker/runtime/template_c/dev",
     "docker/runtime/template_c/qa",
@@ -179,6 +202,8 @@ class Wizard:
         self.git_shell_existing: List[Tuple[str, str, str]] = []
         self.git_shell_skipped: Dict[str, str] = {}
         self.qa_autoload_repair_offered = False
+        self.ssh_ready = False
+        self.backend_recreate_needed = False
         self.system = platform.system()
         self.uid = os.getuid() if hasattr(os, "getuid") else None
         self.gid = os.getgid() if hasattr(os, "getgid") else None
@@ -237,7 +262,9 @@ class Wizard:
         except FileNotFoundError:
             return subprocess.CompletedProcess(list(cmd), 127, "", "command not found")
         except subprocess.TimeoutExpired as exc:
-            return subprocess.CompletedProcess(list(cmd), 124, exc.stdout or "", exc.stderr or "timeout")
+            stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else exc.stdout or ""
+            stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr or "timeout"
+            return subprocess.CompletedProcess(list(cmd), 124, stdout, stderr)
 
     def ask(self, prompt: str, default: bool = False) -> bool:
         if self.args.dry_run or self.args.doctor_only:
@@ -258,7 +285,7 @@ class Wizard:
     def sudo_cmd(self, cmd: Sequence[str]) -> List[str]:
         if self.uid == 0:
             return list(cmd)
-        return ["sudo", *cmd]
+        return [str(self.rel("docker/bin/privileged")), *cmd]
 
     def write_text(self, path: Path, content: str) -> None:
         path.write_text(content, encoding="utf-8")
@@ -278,6 +305,107 @@ class Wizard:
             key, value = stripped.split("=", 1)
             values[key.strip()] = value.strip().strip("'\"")
         return values
+
+    def setting(self, key: str, default: str = "") -> str:
+        return os.environ.get(key) or self.parse_env().get(key) or default
+
+    def ssh_config_path(self) -> Path:
+        return Path(self.setting("SSH_CONFIG", str(Path.home() / ".ssh/config"))).expanduser()
+
+    def configure_qa_ssh(self) -> None:
+        self.step("Configurando la conexión SSH actual de QA")
+        if not self.command_exists("ssh"):
+            self.fail("Falta OpenSSH; ejecuta make install-tools.")
+            return
+        config = self.ssh_config_path()
+        try:
+            text = self.read_text(config) if config.exists() else ""
+            current = ssh_profile(config, "qa")
+            target = {key: self.setting(f"QA_SSH_{'HOST' if key == 'hostname' else key.upper()}", value) for key, value in QA_CONNECTION.items()}
+            jump = {key: self.setting(f"QA_SSH_JUMP_{'HOST' if key == 'hostname' else key.upper()}", value) for key, value in QA_JUMP.items()}
+            jump_profile = ssh_profile(config, target["proxyjump"])
+            github = ssh_profile(config, "github.com")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.fail(f"No pude leer la configuración SSH: {error}")
+            return
+        user = self.args.ssh_user or self.setting("QA_SSH_USER")
+        if not user and self.setting("SSH_TUNNEL_USER") not in PLACEHOLDER_VALUES:
+            user = self.setting("SSH_TUNNEL_USER")
+        if not user and current.get("hostname") != ["qa"]:
+            user = current.get("user", [""])[0]
+        if not user and jump_profile.get("hostname") == [jump["hostname"]]:
+            user = jump_profile.get("user", [""])[0]
+        if not user and not (self.args.dry_run or self.args.doctor_only) and sys.stdin.isatty():
+            user = input(f"Usuario SSH autorizado para QA [{getpass.getuser()}]: ").strip() or getpass.getuser()
+        identity = self.args.ssh_identity or self.setting("QA_SSH_IDENTITY")
+        identities = [identity] if identity else current.get("identityfile", [])
+        identities = [normalize_identity_value(value, Path.home()) for value in identities]
+        identities = [value for value in identities if Path(value).is_file()]
+        if identity and not identities:
+            self.fail("QA_SSH_IDENTITY no apunta a una llave privada existente.")
+            return
+        if not user:
+            report = self.warn if self.args.dry_run or self.args.doctor_only else self.fail
+            report("Define QA_SSH_USER con tu usuario autorizado: make ssh-config-qa QA_SSH_USER=tu_usuario.")
+            return
+        expected = {**target, "user": user}
+        needs_qa = any(current.get(key) != [value] for key, value in expected.items())
+        current_identities = [normalize_identity_value(value, Path.home()) for value in current.get("identityfile", [])]
+        needs_qa = needs_qa or bool(identity and not set(identities).issubset(current_identities))
+        needs_jump = target["proxyjump"] == "enlacesfo3" and any(jump_profile.get(key) != [value] for key, value in jump.items())
+        needs_github = github.get("port") != ["22"]
+        if needs_qa or needs_jump or needs_github:
+            self.info(f"QA: {target['hostname']}:{target['port']} mediante {target['proxyjump']}; usuario {user}.")
+            if not self.ask("Actualizar SSH conservando la conexión previa como qa-anterior y un respaldo completo?"):
+                return
+            jump_access = {}
+            if jump_profile.get("hostname") == [jump["hostname"]]:
+                jump_access = {key: jump_profile[key] for key in ("user", "identityfile", "identitiesonly") if key in jump_profile}
+            try:
+                fixed, aliases = migrate_qa_config(text, current, target, jump, user, identities, jump_access)
+                if needs_github:
+                    fixed = prepend_ssh_host(fixed, "github.com", {"hostname": "github.com", "user": "git", "port": "22"})
+                backup = save_ssh_config(config, fixed)
+                self.action(f"SSH actualizado en {config}" + (f"; respaldo {backup}" if backup else ""))
+                if aliases:
+                    self.info("Conexiones conservadas: " + ", ".join(aliases))
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self.fail(f"No pude actualizar SSH: {error}")
+                return
+        else:
+            self.ok("QA y su servidor de salto ya usan la configuración actual")
+        if not identities and not os.environ.get("SSH_AUTH_SOCK"):
+            self.warn("No encontré una llave privada ni un agente SSH; necesitas un acceso autorizado para conectar con QA.")
+        alias = self.setting("SSHUTTLE_REMOTE", "qa")
+        options = ["-o", "StrictHostKeyChecking=yes"] if self.args.dry_run or self.args.doctor_only else []
+        result = self.run(["ssh", "-F", str(config), *options, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", alias, "true"], timeout=30)
+        if result.returncode:
+            report = self.warn if self.args.dry_run or self.args.doctor_only else self.fail
+            report(f"No se pudo autenticar con {alias}: {last_line(result.stderr)}")
+        else:
+            self.ssh_ready = True
+            self.ok(f"Conexión SSH a {alias} verificada")
+
+    def check_remote_configuration(self) -> None:
+        self.step("Sincronizando la configuración remota de QA")
+        path = self.rel(self.setting("REDIS_LOCAL_PATH", "docker/php/redisCache.ini"))
+        if not self.ssh_ready:
+            if not path.exists():
+                self.warn("Falta Redis y no hay acceso SSH verificado para descargar su configuración.")
+            return
+        if self.ask("Actualizar Redis, inventario y alias internos desde QA?"):
+            before = path.read_bytes() if path.is_file() else None
+            hosts_path = self.rel("docker-compose.override.yml")
+            hosts_before = hosts_path.read_bytes() if hosts_path.is_file() else None
+            if not self.run_make("redis-config-qa"):
+                self.fail("No se pudo actualizar la configuración de Redis desde QA.")
+            if not self.run_make("cache-servers-qa"):
+                self.fail("No se pudo actualizar el inventario de servidores desde QA.")
+            if not self.run_make("hosts-config-qa"):
+                self.fail("No se pudieron actualizar los alias internos de QA para Docker.")
+            after = path.read_bytes() if path.is_file() else None
+            hosts_after = hosts_path.read_bytes() if hosts_path.is_file() else None
+            self.backend_recreate_needed = before != after or hosts_before != hosts_after
 
     def check_git_shell_commands(self) -> None:
         self.step("Configurando comandos Git de Bash")
@@ -360,13 +488,7 @@ class Wizard:
         if needs_sudo and self.args.skip_sudo:
             self.warn(f"Se requiere sudo para make {target}; omitido por --skip-sudo.")
             return False
-        if needs_sudo and self.uid != 0:
-            authorization = self.run(["sudo", "-v"], timeout=60)
-            if authorization.returncode != 0:
-                self.warn(f"No se pudo autorizar sudo para make {target}: {last_line(authorization.stderr)}")
-                self.info(f"Ejecuta make {target} directamente en otra terminal y vuelve a iniciar el asistente.")
-                return False
-        result = self.run(cmd, timeout=timeout)
+        result = self.run(cmd, timeout=max(timeout, 900) if target in {"install-tools", "install-docker"} else timeout)
         if result.returncode == 0:
             self.action(f"Ejecutado: make {target}")
             if show_output:
@@ -415,7 +537,9 @@ class Wizard:
         else:
             self.warn("Falta curl o wget")
 
-        missing_aux = [cmd for cmd in ["openssl", "sshuttle"] if not self.command_exists(cmd)]
+        missing_aux = [cmd for cmd in ["openssl", "sshuttle", "ssh", "git"] if not self.command_exists(cmd)]
+        if self.system == "Linux" and not self.command_exists("certutil"):
+            missing_aux.append("certutil")
         if not (self.command_exists("curl") or self.command_exists("wget")):
             missing_aux.append("curl-o-wget")
         if self.command_exists("sshuttle"):
@@ -427,9 +551,11 @@ class Wizard:
             self.run_make("install-tools", needs_sudo=(self.system == "Linux"), show_output=True)
 
         if not self.command_exists("docker"):
-            self.warn("Docker no esta instalado o no esta en PATH.")
-            self.info("Instala Docker antes de levantar contenedores. La documentacion incluye pasos para Linux y macOS.")
-            return
+            if self.system == "Linux" and self.command_exists("apt-get") and self.ask("Instalar Docker y Compose desde los paquetes de tu distribución?"):
+                self.run_make("install-docker", needs_sudo=True, show_output=True)
+            if not self.command_exists("docker"):
+                self.fail("Docker no está instalado; instala Docker y Compose antes de levantar el entorno.")
+                return
 
         info = self.run(["docker", "info"], timeout=20)
         if info.returncode == 0:
@@ -446,6 +572,10 @@ class Wizard:
             self.ok(compose.stdout.strip())
         else:
             self.warn("Docker Compose v2 no esta disponible.")
+            if self.system == "Linux" and self.command_exists("apt-get") and self.ask("Instalar el complemento Compose v2 con make install-docker?"):
+                self.run_make("install-docker", needs_sudo=True, show_output=True)
+        if self.system == "Darwin":
+            self.info("Este Compose requiere Docker Desktop con Settings > Resources > Network > Enable host networking activado.")
 
     def explain_linux_docker_permissions(self) -> None:
         user = os.environ.get("USER", "")
@@ -457,6 +587,10 @@ class Wizard:
                 result = self.run(self.sudo_cmd(["usermod", "-aG", "docker", user]), timeout=60)
                 if result.returncode == 0:
                     self.action(f"Usuario agregado al grupo docker: {user}")
+                    if self.command_exists("sg") and not os.environ.get("REDGPS_DOCKER_GROUP_RELOADED"):
+                        self.info("Reiniciando el asistente con el grupo Docker actualizado.")
+                        os.environ["REDGPS_DOCKER_GROUP_RELOADED"] = "1"
+                        os.execvp("sg", ["sg", "docker", "-c", shlex.join([sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])])
                     self.info("Cierra esta terminal y abre una nueva para que el grupo aplique.")
                 else:
                     self.warn(f"No se pudo agregar al grupo docker: {last_line(result.stderr)}")
@@ -467,6 +601,8 @@ class Wizard:
     def check_project_structure(self) -> None:
         self.step("Revisando estructura del proyecto")
         for path in DOCKER_DIRS:
+            if path.startswith(("dev/", "qa/")):
+                continue
             target = self.rel(path)
             if target.exists():
                 self.ok(f"Existe {path}")
@@ -485,9 +621,31 @@ class Wizard:
                 self.warn(f"Falta ruta de aplicacion: {path}")
 
         if missing:
-            self.info("No creare dev/ ni qa/ automaticamente. Esos repos deben clonarse o renombrarse manualmente.")
+            base = self.setting("APP_REPO_BASE_URL", "ssh://git@gitlab.service24gps.com:6611")
+            for environment in ("dev", "qa"):
+                for name, group in APP_REPOSITORIES.items():
+                    target = self.rel(f"{environment}/{name}")
+                    if target.exists() and (not target.is_dir() or any(target.iterdir())):
+                        continue
+                    if self.ask(f"Clonar {environment}/{name} desde GitLab en la rama {environment}?"):
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        result = self.run(["git", "clone", "--branch", environment, "--single-branch", f"{base}/{group}/{name}.git", str(target)], timeout=300)
+                        if result.returncode:
+                            self.warn(f"No se pudo clonar {environment}/{name}: {last_line(result.stderr)}")
+                        else:
+                            self.action(f"Clonado {environment}/{name}")
         else:
             self.ok("Estructura base de aplicaciones completa")
+
+        for path in DATASERVICE_REQUIRED_PATHS:
+            if self.rel(path).is_file():
+                self.ok(f"Archivo base de dataservice encontrado: {path}")
+            else:
+                self.fail(f"Falta {path}; recupera el archivo desde este repositorio.")
+
+        for path in DOCKER_DIRS:
+            if path.startswith(("dev/", "qa/")) and self.rel(path.split("/public/", 1)[0] + "/public/index.php").is_file():
+                self.ensure_dir(self.rel(path))
 
         optional_missing = [path for path in APP_OPTIONAL_PATHS if not self.rel(path).exists()]
         optional_present = [path for path in APP_OPTIONAL_PATHS if self.rel(path).exists()]
@@ -516,7 +674,7 @@ class Wizard:
 
         env_values = self.parse_env()
         if env_values:
-            for key in ["SSHUTTLE_REMOTE", "SSH_TUNNEL_HOST"]:
+            for key in ["SSHUTTLE_REMOTE"]:
                 value = env_values.get(key, "")
                 if not value:
                     if key == "SSHUTTLE_REMOTE":
@@ -534,16 +692,35 @@ class Wizard:
                 else:
                     self.info(f"{key} no esta definido; make vpn-qa lo calculara desde ~/.ssh/config")
 
-        redis_real = self.rel("docker/php/redisCache.ini")
+            obsolete = {}
+            if env_values.get("SSHUTTLE_ROUTES") in {"0/0", "0.0.0.0/0"}:
+                obsolete["SSHUTTLE_ROUTES"] = None
+            if env_values.get("SSH_TUNNEL_HOST") == "164.90.145.86":
+                obsolete["SSH_TUNNEL_HOST"] = QA_CONNECTION["hostname"]
+            if env_values.get("SSH_TUNNEL_EXCLUDE_HOST") == "164.90.145.86":
+                obsolete["SSH_TUNNEL_EXCLUDE_HOST"] = None
+                obsolete["SSH_TUNNEL_EXCLUDE_PORT"] = None
+            if obsolete:
+                self.warn(".env conserva ajustes de la conexión anterior: " + ", ".join(obsolete))
+                if self.ask("Actualizar los ajustes antiguos de .env y conservar una copia previa?"):
+                    backup = env_path.with_name(f".env.redgps-{datetime.now():%Y%m%d-%H%M%S-%f}.bak")
+                    shutil.copy2(env_path, backup)
+                    backup.chmod(0o600)
+                    content = self.read_text(env_path)
+                    for name, value in obsolete.items():
+                        replacement = f"{name}={value}" if value is not None else ""
+                        content = re.sub(rf"(?m)^{re.escape(name)}\s*=.*$", replacement, content)
+                        os.environ.pop(name, None)
+                    self.write_text(env_path, content)
+                    self.action("Actualizada .env para la conexión actual y las rutas específicas de VPN")
+
+        redis_real = self.rel(self.setting("REDIS_LOCAL_PATH", "docker/php/redisCache.ini"))
         redis_example = self.rel("docker/php/redisCache.ini.example")
         if redis_real.exists():
             self.ok("docker/php/redisCache.ini existe")
         elif redis_example.exists():
             self.warn("Falta docker/php/redisCache.ini")
-            if self.ask("Crear docker/php/redisCache.ini desde la plantilla example?"):
-                shutil.copy2(redis_example, redis_real)
-                self.action("Creado docker/php/redisCache.ini desde .example")
-                self.warn("Edita docker/php/redisCache.ini con valores autorizados antes de usar Redis remoto.")
+            self.info("El asistente lo descargara desde QA despues de configurar SSH.")
         else:
             self.warn("Falta docker/php/redisCache.ini.example")
 
@@ -563,19 +740,19 @@ class Wizard:
             self.warn(f"No se pudo leer /etc/hosts: {exc}")
             return
 
-        missing = [host for host in EXPECTED_HOSTS if host not in content]
+        missing = missing_hosts(content)
         if not missing:
             self.ok("Hosts locales ya estan presentes")
             return
 
         self.warn("Faltan hosts locales: " + ", ".join(missing))
-        block = "\n# REDGPS Docker local\n" + "\n".join(f"127.0.0.1 {host}" for host in missing) + "\n"
+        block = repair_hosts(content)
         if self.args.skip_sudo:
             self.warn("No se modificara /etc/hosts por --skip-sudo.")
             self.info(block.strip())
             return
-        if self.ask("Agregar hosts faltantes a /etc/hosts con sudo?"):
-            result = self.run(self.sudo_cmd(["tee", "-a", "/etc/hosts"]), input_text=block, timeout=30)
+        if self.ask("Corregir o agregar los hosts locales en /etc/hosts con sudo?"):
+            result = self.run(self.sudo_cmd(["tee", "/etc/hosts"]), input_text=block, timeout=30)
             if result.returncode == 0:
                 self.action("Hosts locales agregados a /etc/hosts")
             else:
@@ -587,11 +764,20 @@ class Wizard:
         key = self.rel("docker/apache/certs/dev.redgps.local.key")
         ca = self.rel("docker/apache/certs/redgps-local-dev-ca.crt")
 
-        if cert.exists() and key.exists() and ca.exists():
-            self.ok("Certificados locales existen")
+        valid = cert.is_file() and key.is_file() and ca.is_file()
+        if valid:
+            valid = self.run(["openssl", "x509", "-in", str(cert), "-checkend", "2592000", "-noout"]).returncode == 0
+            valid = valid and self.run(["openssl", "x509", "-in", str(ca), "-checkend", "2592000", "-noout"]).returncode == 0
+            for host in EXPECTED_HOSTS:
+                valid = valid and self.run(["openssl", "verify", "-CAfile", str(ca), "-verify_hostname", host, str(cert)]).returncode == 0
+            public_key = self.run(["openssl", "pkey", "-in", str(key), "-pubout"])
+            cert_key = self.run(["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"])
+            valid = valid and public_key.returncode == 0 and public_key.stdout == cert_key.stdout
+        if valid:
+            self.ok("Certificado vigente, llave correcta y SAN válidos para los seis dominios locales")
         else:
-            self.warn("Faltan certificados locales")
-            if self.ask("Generar certificados con make certs?"):
+            self.warn("Faltan certificados válidos, están próximos a vencer o no cubren los dominios actuales")
+            if self.ask("Generar o renovar certificados con make certs conservando la CA válida?"):
                 self.run_make("certs")
 
         if ca.exists():
@@ -632,11 +818,13 @@ class Wizard:
 
     def ca_is_installed(self, ca: Path) -> bool:
         if self.system == "Linux":
-            installed = Path("/usr/local/share/ca-certificates/redgps-local-dev-ca.crt")
-            return installed.exists()
+            expected = certificate_fingerprint(ca.read_text(encoding="utf-8"))
+            paths = [Path("/usr/local/share/ca-certificates/redgps-local-dev-ca.crt"), Path("/etc/pki/ca-trust/source/anchors/redgps-local-dev-ca.crt")]
+            same = any(path.is_file() and certificate_fingerprint(path.read_text(encoding="utf-8")) == expected for path in paths)
+            return bool(expected and same and self.run(["openssl", "verify", str(ca)]).returncode == 0)
         if self.system == "Darwin" and self.command_exists("security"):
             result = self.run(
-                ["security", "find-certificate", "-c", "redgps-local-dev-ca", "/Library/Keychains/System.keychain"],
+                ["security", "verify-cert", "-c", str(ca), "-p", "basic"],
                 timeout=20,
             )
             return result.returncode == 0
@@ -645,9 +833,6 @@ class Wizard:
     def nss_ca_is_installed(self, ca: Path) -> bool:
         if self.system != "Linux" or not self.command_exists("certutil"):
             return False
-        nss_db = Path.home() / ".pki" / "nssdb"
-        if not (nss_db / "cert9.db").exists():
-            return False
         try:
             expected_fingerprint = certificate_fingerprint(ca.read_text(encoding="utf-8"))
         except OSError:
@@ -655,17 +840,24 @@ class Wizard:
         if expected_fingerprint is None:
             return False
 
-        certificates = self.run(["certutil", "-L", "-d", f"sql:{nss_db}"], timeout=20)
-        if certificates.returncode != 0:
-            return False
-        for nickname in nss_certificate_nicknames(certificates.stdout):
-            certificate = self.run(
-                ["certutil", "-L", "-d", f"sql:{nss_db}", "-n", nickname, "-a"],
-                timeout=20,
-            )
-            if certificate.returncode == 0 and certificate_fingerprint(certificate.stdout) == expected_fingerprint:
-                return True
-        return False
+        home = Path.home()
+        databases = [home / ".pki/nssdb"]
+        for pattern in [".local/share/pki/nssdb/cert9.db", ".mozilla/firefox/*/cert9.db", "snap/firefox/common/.mozilla/firefox/*/cert9.db", ".var/app/org.mozilla.firefox/.mozilla/firefox/*/cert9.db"]:
+            databases.extend(path.parent for path in home.glob(pattern))
+        for database in set(databases):
+            if not (database / "cert9.db").is_file():
+                return False
+            certificates = self.run(["certutil", "-L", "-d", f"sql:{database}"], timeout=20)
+            trusted = [line.rsplit(None, 1)[0].rstrip() for line in certificates.stdout.splitlines() if line.split() and "C" in line.split()[-1].split(",")[0]]
+            valid = False
+            for nickname in trusted:
+                certificate = self.run(["certutil", "-L", "-d", f"sql:{database}", "-n", nickname, "-a"], timeout=20)
+                if certificate.returncode == 0 and certificate_fingerprint(certificate.stdout) == expected_fingerprint:
+                    valid = True
+                    break
+            if not valid:
+                return False
+        return True
 
     def check_vhosts_and_htaccess(self) -> None:
         self.step("Revisando VirtualHosts Docker y .htaccess de aplicaciones")
@@ -805,7 +997,7 @@ class Wizard:
 
     def check_ssh_and_vpn(self) -> None:
         self.step("Revisando SSH y tunel QA")
-        ssh_config = Path.home() / ".ssh" / "config"
+        ssh_config = self.ssh_config_path()
         if ssh_config.exists():
             self.ok("~/.ssh/config existe")
             self.check_ssh_identityfile_paths(ssh_config)
@@ -814,7 +1006,8 @@ class Wizard:
 
         ssh_profiles = {}
         if self.command_exists("ssh"):
-            for alias, expected in SSH_REQUIRED_ALIASES.items():
+            expected_aliases = {**SSH_REQUIRED_ALIASES, "qa": {key: self.setting(f"QA_SSH_{'HOST' if key == 'hostname' else key.upper()}", value) for key, value in QA_CONNECTION.items()}}
+            for alias, expected in expected_aliases.items():
                 ssh_g = self.run(["ssh", "-F", str(ssh_config), "-G", alias], timeout=20)
                 if ssh_g.returncode == 0:
                     self.ok(f"Alias SSH {alias} se puede leer con ssh -G")
@@ -835,7 +1028,7 @@ class Wizard:
                     if user:
                         self.info(f"Usuario SSH para {alias}: {user}")
                     identity_files = ssh_lists.get("identityfile", [])
-                    existing_identities = [path for path in identity_files if Path(path).exists()]
+                    existing_identities = [normalize_identity_value(path, Path.home()) for path in identity_files if Path(normalize_identity_value(path, Path.home())).is_file()]
                     root_identities = [path for path in identity_files if path.startswith("/root/")]
                     ssh_profiles[alias] = {
                         "host": host,
@@ -870,7 +1063,11 @@ class Wizard:
                 self.warn("make vpn-qa contiene rutas /root/.ssh; revisa SSH_CONFIG.")
             elif str(ssh_config) in preview:
                 self.ok(f"make vpn-qa usa SSH_CONFIG={ssh_config}")
-            self.info("Comando vpn-qa: " + preview)
+            if " 0/0" in preview or " 0.0.0.0/0" in preview:
+                self.warn("La VPN todavía tiene una ruta para todo Internet; elimina SSHUTTLE_ROUTES=0/0 de .env.")
+            else:
+                self.ok("La VPN usa rutas específicas de infraestructura")
+            self.info("Para iniciar el túnel: make vpn-qa")
         else:
             self.warn(f"No pude previsualizar make vpn-qa: {last_line(vpn_preview.stderr or vpn_preview.stdout)}")
 
@@ -912,7 +1109,7 @@ class Wizard:
             self.warn(f"No pude leer ~/.ssh/config para corregir dev: {exc}")
             return
 
-        fixed = upsert_ssh_host(
+        fixed = prepend_ssh_host(
             original,
             "dev",
             {
@@ -921,16 +1118,11 @@ class Wizard:
                 "port": expected["port"],
                 "identityfile": qa_identity,
                 "identitiesonly": "yes",
+                "proxyjump": expected["proxyjump"],
             },
         )
-        if fixed is None:
-            self.warn("El alias dev comparte un bloque Host con otros aliases; corrigelo manualmente para no alterar los demas.")
-            return
-
-        backup = ssh_config.with_name("config.redgps.bak")
         try:
-            shutil.copy2(ssh_config, backup)
-            self.write_text(ssh_config, fixed)
+            backup = save_ssh_config(ssh_config, fixed)
         except OSError as exc:
             self.warn(f"No pude actualizar ~/.ssh/config: {exc}")
             return
@@ -958,9 +1150,7 @@ class Wizard:
             self.warn(change)
         self.info("Usa rutas absolutas para IdentityFile; funcionan igual en Linux, Fedora, Ubuntu, Mint y macOS.")
         if self.ask("Normalizar IdentityFile de dev/qa en ~/.ssh/config?"):
-            backup = ssh_config.with_name("config.redgps.bak")
-            shutil.copy2(ssh_config, backup)
-            self.write_text(ssh_config, fixed_content)
+            backup = save_ssh_config(ssh_config, fixed_content)
             self.action(f"Normalizado ~/.ssh/config; respaldo creado en {backup}")
 
     def check_cache_servers(self) -> None:
@@ -1013,6 +1203,9 @@ class Wizard:
 
     def check_docker_runtime(self) -> None:
         self.step("Revisando Docker Compose y contenedores")
+        if any(not self.rel(path).exists() for path in [*APP_REQUIRED_PATHS, *DATASERVICE_REQUIRED_PATHS]):
+            self.fail("Faltan archivos base de las aplicaciones o dataservice; se omite el arranque de contenedores para no montar carpetas vacías.")
+            return
         if not self.command_exists("docker"):
             self.warn("Omito revision de contenedores porque Docker no esta disponible.")
             return
@@ -1022,6 +1215,32 @@ class Wizard:
             self.ok("docker compose config --quiet correcto")
         else:
             self.warn(f"docker compose config fallo: {last_line(config.stderr or config.stdout)}")
+            return
+
+        running = self.run(["docker", "compose", "ps", "--status", "running", "--services"], timeout=20)
+        if {"dev_web", "qa_web"}.issubset(set(running.stdout.split())):
+            self.check_container_aliases()
+        if not {"web", "dev_web", "qa_web"}.issubset(set(running.stdout.split())):
+            if self.ask("Construir y levantar los servicios locales que faltan con make build?"):
+                self.run_make("build", show_output=True, timeout=1200)
+        elif self.backend_recreate_needed and self.ask("Recrear los contenedores para aplicar Redis y los alias internos actualizados?"):
+            result = self.run(["docker", "compose", "up", "-d", "--force-recreate", "dev_web", "qa_web", "web"], timeout=180)
+            if result.returncode:
+                self.fail("No se pudieron recrear los contenedores para aplicar Redis y los alias internos de QA.")
+            else:
+                self.action("Contenedores recreados para usar Redis y los alias internos actuales de QA")
+        gateway = self.run(["docker", "compose", "exec", "-T", "web", "nginx", "-t"], timeout=20)
+        if gateway.returncode:
+            self.warn("El gateway no usa la configuración Nginx actual o todavía no está listo.")
+            if self.ask("Recrear el gateway web con el servicio Nginx del Compose actual?"):
+                self.run(["docker", "compose", "up", "-d", "--no-deps", "--force-recreate", "web"], timeout=180)
+        else:
+            self.ok("Sintaxis del gateway Nginx válida")
+        if not (self.args.dry_run or self.args.doctor_only):
+            reload = self.run(["docker", "compose", "exec", "-T", "web", "nginx", "-s", "reload"], timeout=20)
+            if reload.returncode:
+                self.warn("No se pudo recargar el gateway después de revisar los certificados.")
+        self.check_https_gateway()
 
         ps = self.run(["docker", "compose", "ps"], timeout=30)
         if ps.returncode == 0:
@@ -1106,7 +1325,10 @@ class Wizard:
                     "curl",
                     "-s",
                     "-S",
-                    "-k",
+                    "--resolve",
+                    "qa.redgps.local:8001:127.0.0.1",
+                    "--noproxy",
+                    "*",
                     "--max-time",
                     "20",
                     "-o",
@@ -1115,7 +1337,7 @@ class Wizard:
                     "%{http_code} %{time_total} %{size_download}",
                     "-H",
                     "Host: qa.redgps.local",
-                    "https://127.0.0.1:8001/login",
+                    "https://qa.redgps.local:8001/login",
                 ],
                 timeout=30,
             )
@@ -1134,6 +1356,44 @@ class Wizard:
                 self.inspect_recent_qa_logs()
             else:
                 self.warn("No pude probar https://qa.redgps.local:8001/login")
+
+    def check_container_aliases(self) -> None:
+        path = self.rel("docker-compose.override.yml")
+        if not path.is_file():
+            self.warn("Faltan los alias internos de QA para Docker; ejecuta make hosts-config-qa o make doctor-qa.")
+            return
+        try:
+            desired = json.loads(path.read_text())["services"]
+            for service in ("dev_web", "qa_web"):
+                expected = {f"{host}:{address}" for host, address in desired[service]["extra_hosts"].items()}
+                result = self.run(["docker", "inspect", "--format", "{{json .HostConfig.ExtraHosts}}", self.compose_service_container(service)], timeout=20)
+                actual = {item.replace("=", ":", 1) for item in json.loads(result.stdout) or []} if result.returncode == 0 else set()
+                if expected.issubset(actual):
+                    self.ok(f"{service} usa los alias internos actuales de QA")
+                else:
+                    self.backend_recreate_needed = True
+                    report = self.warn if self.args.dry_run or self.args.doctor_only else self.info
+                    report(f"{service} necesita recrearse para aplicar los alias internos de QA.")
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            self.fail(f"No se pudo validar la configuración local de alias: {exc}")
+
+    def check_https_gateway(self) -> None:
+        if not self.command_exists("curl"):
+            return
+        for host in EXPECTED_HOSTS:
+            for port in (80, 18080, 8001):
+                path = "/login?setup=1"
+                result = self.run(["curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "5", "--resolve", f"{host}:{port}:127.0.0.1", "-o", os.devnull, "-w", "%{http_code} %{redirect_url}", f"http://{host}:{port}{path}"], timeout=10)
+                expected = f"308 https://{host}:8001{path}"
+                if result.returncode == 0 and result.stdout.strip() == expected:
+                    self.ok(f"{host}:{port} redirige a HTTPS conservando la ruta")
+                else:
+                    self.warn(f"Redirección HTTP incorrecta en {host}:{port}: {result.stdout.strip() or last_line(result.stderr)}")
+            result = self.run(["curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "10", "--resolve", f"{host}:8001:127.0.0.1", "-o", os.devnull, "-w", "%{http_code}", f"https://{host}:8001/login"], timeout=15)
+            if result.returncode == 0:
+                self.ok(f"Certificado HTTPS de {host} aceptado por el sistema")
+            else:
+                self.warn(f"No se pudo verificar HTTPS para {host}: {last_line(result.stderr)}")
 
     def check_qa_container_mounts(self) -> bool:
         container = self.compose_service_container("qa_web")
@@ -1500,7 +1760,7 @@ echo json_encode(array(
 
         if self.warnings:
             self.say("")
-            self.say("Avisos pendientes:")
+            self.say("Avisos registrados durante la revisión:")
             for warning in self.warnings:
                 self.say(f"  - {warning}")
 
@@ -1509,28 +1769,53 @@ echo json_encode(array(
             self.say("Errores:")
             for failure in self.failures:
                 self.say(f"  - {failure}")
-            return 1 if self.args.strict else 0
+            return 1
 
         return 1 if (self.args.strict and self.warnings) else 0
 
     def run_all(self) -> int:
         self.say("REDGPS Docker setup wizard")
         self.say(f"Raiz del proyecto: {self.root}")
+        if self.uid == 0 and os.environ.get("SUDO_USER") and not (self.args.dry_run or self.args.doctor_only):
+            self.fail("Ejecuta el asistente sin sudo; solicitará privilegios solo en las operaciones que los necesiten.")
+            return 1
         if self.args.dry_run or self.args.doctor_only:
             self.say("Modo revision: no se modificaran archivos ni configuraciones del sistema.")
 
+        if self.args.ssh_only:
+            self.configure_qa_ssh()
+            return self.print_summary()
+        if self.args.hosts_only:
+            self.check_hosts()
+            return self.print_summary()
+
         self.check_os_and_tools()
+        self.check_env_files()
+        self.configure_qa_ssh()
         self.check_project_structure()
         self.check_git_shell_commands()
-        self.check_env_files()
         self.check_hosts()
         self.check_certs()
         self.check_vhosts_and_htaccess()
         self.check_permissions()
+        self.check_remote_configuration()
         self.check_ssh_and_vpn()
         self.check_cache_servers()
+        self.ensure_qa_vpn()
         self.check_docker_runtime()
         return self.print_summary()
+
+    def ensure_qa_vpn(self) -> None:
+        alias = self.setting("SSHUTTLE_REMOTE", "qa")
+        result = self.run(["pgrep", "-af", "sshuttle"], timeout=10)
+        if any(re.search(r"(?:^|\s)-r\s+" + re.escape(alias) + r"(?:\s|$)", line) and "--firewall" not in line for line in result.stdout.splitlines()):
+            self.ok(f"Túnel SSH de {alias} activo")
+            return
+        if not self.ssh_ready:
+            self.warn("No hay un túnel de QA activo ni acceso SSH verificado.")
+            return
+        if self.ask("Iniciar la VPN de QA en segundo plano para usar y comprobar la aplicación?"):
+            self.run_make("vpn-qa-start", needs_sudo=True, show_output=True)
 
 
 def walk_limited(start: Path, limit: int) -> Iterable[Path]:
@@ -1699,7 +1984,7 @@ def upsert_ssh_host(text: str, alias: str, values: Dict[str, str]) -> Optional[s
             end = index
             break
 
-    managed = {"hostname", "user", "port", "identityfile", "identitiesonly"}
+    managed = {"hostname", "user", "port", "identityfile", "identitiesonly", "proxyjump", "proxycommand"}
     preserved = []
     for raw_line in lines[start + 1 : end]:
         parts = raw_line.strip().split(None, 1)
@@ -1716,6 +2001,7 @@ def ssh_host_block(alias: str, values: Dict[str, str], newline: str) -> str:
         ("port", "Port"),
         ("identityfile", "IdentityFile"),
         ("identitiesonly", "IdentitiesOnly"),
+        ("proxyjump", "ProxyJump"),
     ]
     lines = [f"Host {alias}{newline}"]
     lines.extend(f"    {label} {values[key]}{newline}" for key, label in labels if values.get(key))
@@ -1796,13 +2082,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--yes", action="store_true", help="Acepta automaticamente reparaciones no destructivas.")
     parser.add_argument("--skip-sudo", action="store_true", help="No ejecuta acciones que requieran sudo.")
     parser.add_argument("--strict", action="store_true", help="Devuelve codigo 1 si quedan avisos o errores.")
+    parser.add_argument("--ssh-only", action="store_true", help="Configura y comprueba únicamente el acceso SSH a QA.")
+    parser.add_argument("--hosts-only", action="store_true", help="Configura únicamente los seis hosts locales.")
+    parser.add_argument("--ssh-user", help="Usuario SSH autorizado para QA.")
+    parser.add_argument("--ssh-identity", help="Ruta de la llave privada SSH existente.")
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     wizard = Wizard(args)
-    return wizard.run_all()
+    try:
+        return wizard.run_all()
+    except KeyboardInterrupt:
+        wizard.say("\nInstalación interrumpida; se conservan los cambios ya realizados.")
+        return 130
 
 
 if __name__ == "__main__":

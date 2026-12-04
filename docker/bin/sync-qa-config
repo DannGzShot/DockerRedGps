@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+
+import argparse
+import configparser
+import io
+import ipaddress
+import json
+from pathlib import Path
+import os
+import re
+import shlex
+import subprocess
+import tarfile
+import tempfile
+
+
+def hosts_override(content):
+    hosts = {}
+    for line in content.decode().splitlines():
+        fields = line.split("#", 1)[0].split()
+        if len(fields) < 2:
+            continue
+        try:
+            address = ipaddress.ip_address(fields[0])
+        except ValueError:
+            continue
+        if address.version != 4 or address.is_loopback or address.is_unspecified or address.is_link_local or address.is_multicast or address.is_reserved:
+            continue
+        for alias in fields[1:]:
+            alias = alias.lower()
+            if not alias.endswith((".redgps.com", ".service24gps.com")) or len(alias) > 253:
+                continue
+            if not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in alias.split(".")):
+                continue
+            hosts.setdefault(alias, str(address))
+    if not any(name in hosts for name in ("sesiones.redgps.com", "sesionese1.service24gps.com")):
+        raise ValueError("Los alias de QA no incluyen el servidor de sesiones.")
+    return {
+        "x-redgps-qa-hosts": True,
+        "services": {service: {"extra_hosts": dict(sorted(hosts.items()))} for service in ("dev_web", "qa_web")},
+    }
+
+
+def download(args):
+    if args.kind in {"redis", "hosts"}:
+        command = "cat -- " + shlex.quote(args.source)
+    else:
+        if any(Path(name).name != name or name.startswith("-") for name in args.files):
+            raise ValueError("Nombre de caché inválido.")
+        command = "cd " + shlex.quote(args.source) + " && tar -cf - -- " + " ".join(map(shlex.quote, args.files))
+    result = subprocess.run(["ssh", "-F", args.config, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", args.remote, command], capture_output=True, timeout=60)
+    if result.returncode:
+        raise ValueError("No se pudo descargar la configuración de QA; se conservan los archivos locales.")
+    if args.kind == "hosts":
+        path = Path(args.destination)
+        if path.exists():
+            try:
+                previous = json.loads(path.read_text())
+            except (ValueError, UnicodeError):
+                raise ValueError("El override de Docker existente no pertenece al instalador; se conserva sin cambios.") from None
+            services = previous.get("services") if isinstance(previous, dict) else None
+            if not isinstance(services, dict) or previous.get("x-redgps-qa-hosts") is not True or set(previous) != {"x-redgps-qa-hosts", "services"} or set(services) != {"dev_web", "qa_web"} or any(not isinstance(service, dict) or set(service) != {"extra_hosts"} for service in services.values()):
+                raise ValueError("El override de Docker contiene configuración ajena al instalador; se conserva sin cambios.")
+        files = {path: (json.dumps(hosts_override(result.stdout), indent=2, sort_keys=True) + "\n").encode()}
+    elif args.kind == "redis":
+        config = configparser.ConfigParser(interpolation=None)
+        config.read_string("[DEFAULT]\n" + result.stdout.decode())
+        hosts = [config[section].get("host", "").strip().strip("\"'") for section in [config.default_section] + config.sections()]
+        if not any(host and host != "your-redis-host" for host in hosts):
+            raise ValueError("La configuración remota de Redis no contiene un host válido.")
+        files = {Path(args.destination): result.stdout}
+    else:
+        files = {}
+        with tarfile.open(fileobj=io.BytesIO(result.stdout)) as archive:
+            for member in archive:
+                if not member.isfile() or member.name not in args.files:
+                    raise ValueError("El archivo remoto contiene entradas inesperadas.")
+                content = archive.extractfile(member).read()
+                if member.name.endswith(".json") and member.name != "cache_servers_REGION_DATACENTER.json":
+                    data = json.loads(content)
+                    if not isinstance(data, (dict, list)):
+                        raise ValueError("El inventario remoto no contiene servidores válidos.")
+                elif not content.strip():
+                    raise ValueError("El inventario remoto contiene un archivo vacío.")
+                files[Path(args.destination) / member.name] = content
+        if {path.name for path in files} != set(args.files):
+            raise ValueError("La descarga del inventario está incompleta.")
+    temporary_files = []
+    try:
+        for path, content in files.items():
+            if path.is_file() and path.read_bytes() == content:
+                if args.kind == "redis":
+                    path.chmod(0o600)
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+                temporary.write(content)
+                temporary_files.append((Path(temporary.name), path))
+        for temporary, path in temporary_files:
+            temporary.chmod(0o600 if args.kind == "redis" else 0o644)
+            os.replace(temporary, path)
+    finally:
+        for temporary, path in temporary_files:
+            temporary.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("kind", choices=["redis", "cache", "hosts"])
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--remote", required=True)
+    parser.add_argument("--source", required=True)
+    parser.add_argument("--destination", required=True)
+    parser.add_argument("files", nargs="*")
+    args = parser.parse_intermixed_args()
+    try:
+        download(args)
+    except (OSError, ValueError, configparser.Error, tarfile.TarError, subprocess.SubprocessError) as error:
+        reason = str(error) if type(error) is ValueError or isinstance(error, OSError) else "La descarga falló o contiene datos no válidos."
+        print(f"No se pudo sincronizar {args.kind}: {reason}")
+        return 1
+    print(f"Configuración {args.kind} actualizada en {args.destination}.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

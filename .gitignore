@@ -6,12 +6,29 @@
 !**/.env.*.example
 
 # Repositorios de aplicacion clonados para el entorno local
-/dataservice/
 /dev/
 /qa/
 /master/
 
+# Base de dataservice; conservar locales los datos y scripts no revisados.
+/dataservice/**
+!/dataservice/.htaccess
+!/dataservice/UpdateJsons.php
+!/dataservice/_index.php
+!/dataservice/cargarJsonMemcached.php
+!/dataservice/createJsonFiles.php
+!/dataservice/new_index.php
+!/dataservice/struct_gw.json
+!/dataservice/struct_gwdemo.json
+!/dataservice/struct_gwg4.json
+!/dataservice/struct_gwpri.json
+!/dataservice/struct_gwsec.json
+!/dataservice/struct_sec.json
+!/dataservice/*/
+!/dataservice/*/.gitkeep
+
 # Configuraciones reales generadas desde servidores
+/docker-compose.override.yml
 **/redisCache.ini
 !**/redisCache.ini.example
 **/var-cache/**/*.cfg
@@ -56,10 +73,6 @@ __pycache__/
 *.py[cod]
 
 # Datos operativos generados por dataservice
-dataservice/equipos_json/
-dataservice/json_last_with_ignition_off/
-dataservice/logs*/
-dataservice/empty_data/*.json
 master/dataservice/equipos_json/
 master/dataservice/json_last_with_ignition_off/
 master/dataservice/logs*/

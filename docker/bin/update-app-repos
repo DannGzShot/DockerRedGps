@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 # Autor: DannGzShot
 # Fecha de creacion: 16/03/2026
-# Descripcion: Actualiza repos de aplicacion con rebase y autostash para mantenerlos compatibles con Docker local.
+# Descripcion: Actualiza repos de aplicacion sin reescribir commits ni descartar trabajo local.
 
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 project_root="$(cd -- "$script_dir/../.." && pwd -P)"
-git_tools="$project_root/bin/git-tools.sh"
 environment="${1:-all}"
 mode="${2:-pull}"
 
@@ -47,11 +46,25 @@ update_repo() {
     return
   fi
 
-  if [[ "$mode" == "--status" || "$mode" == "status" ]]; then
-    bash "$git_tools" update-path --repo "$repo_path" --remote "${REMOTE:-origin}" --label "$label" --status
-  else
-    bash "$git_tools" update-path --repo "$repo_path" --remote "${REMOTE:-origin}" --label "$label"
+  [[ -e "$repo_path/.git" ]] || { echo "ERROR: $label no es un repositorio independiente." >&2; return 1; }
+  git -C "$repo_path" status --short --branch
+  [[ "$mode" != "--status" && "$mode" != "status" ]] || return 0
+  local operation operation_path branch
+  for operation in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+    operation_path="$(git -C "$repo_path" rev-parse --git-path "$operation")"
+    [[ "$operation_path" = /* ]] || operation_path="$repo_path/$operation_path"
+    if [[ -e "$operation_path" ]]; then
+      echo "ERROR: $label tiene una operación Git pendiente; no se actualizará." >&2
+      return 1
+    fi
+  done
+  git -C "$repo_path" fetch "${REMOTE:-origin}" || return 1
+  if [[ -n "$(git -C "$repo_path" status --porcelain)" ]]; then
+    echo "AVISO: $label tiene trabajo local; se conserva sin hacer pull." >&2
+    return 1
   fi
+  branch="$(git -C "$repo_path" symbolic-ref --quiet --short HEAD)" || return 1
+  git -C "$repo_path" pull --ff-only "${REMOTE:-origin}" "$branch"
 }
 
 failed=0

@@ -2,10 +2,11 @@
 # Fecha de creacion: 16/03/2026
 # Descripcion: Centraliza comandos para levantar, construir y administrar el entorno Docker local.
 
--include .env
-export
+PROJECT_ROOT := $(abspath $(dir $(firstword $(MAKEFILE_LIST))))
+-include $(PROJECT_ROOT)/.env
 
-PROJECT_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+SETUP_ARGS ?=
+.DEFAULT_GOAL := help
 
 SSHUTTLE_REMOTE ?= qa
 SSH_CONFIG ?= $(shell printf '%s/.ssh/config' "$$HOME")
@@ -20,10 +21,12 @@ SSHUTTLE_LOOPBACK_EXCLUDE ?= 127.0.0.1/32
 # Solo infraestructura de QA: con 0/0 todo Internet pasaba por el túnel SSH (~3 Mbps).
 SSHUTTLE_PRIVATE_ROUTES ?= 10.0.0.0/8
 SSHUTTLE_EXTRA_ROUTES ?= 64.225.91.196/32 45.55.108.249/32
-SSHUTTLE_ROUTE_SOURCES ?= $(PROJECT_ROOT)/$(CACHE_SERVERS_LOCAL_PATH) $(PROJECT_ROOT)/$(REDIS_LOCAL_PATH)
+SSHUTTLE_ROUTE_SOURCES ?= $(abspath $(CACHE_SERVERS_LOCAL_PATH)) $(abspath $(REDIS_LOCAL_PATH)) $(wildcard $(PROJECT_ROOT)/docker-compose.override.yml)
 SSHUTTLE_AUTO_ROUTES ?= $(shell $(PYTHON) "$(PROJECT_ROOT)/docker/bin/sshuttle-routes" routes $(foreach subnet,$(SSHUTTLE_PRIVATE_ROUTES),--covered "$(subnet)") $(foreach source,$(SSHUTTLE_ROUTE_SOURCES),"$(source)") || printf 'SSHUTTLE_ROUTE_ERROR')
 SSHUTTLE_ROUTES ?= $(SSHUTTLE_PRIVATE_ROUTES) $(SSHUTTLE_EXTRA_ROUTES) $(SSHUTTLE_AUTO_ROUTES)
 SSHUTTLE_FLAGS ?= --dns
+SSHUTTLE_PIDFILE ?= $(PROJECT_ROOT)/docker/runtime/sshuttle-qa.pid
+SSHUTTLE_COMMAND = sshuttle $(SSHUTTLE_FLAGS) -r $(SSHUTTLE_REMOTE) -e "$(SSHUTTLE_SSH_CMD)" -x $(SSHUTTLE_EXCLUDE_REMOTE) $(foreach endpoint,$(SSHUTTLE_JUMP_EXCLUDES),-x $(endpoint)) -x $(SSHUTTLE_LOOPBACK_EXCLUDE) $(SSHUTTLE_ROUTES)
 REDIS_REMOTE_PATH ?= /home/redgps/redisCache.ini
 REDIS_LOCAL_PATH ?= docker/php/redisCache.ini
 CACHE_SERVERS_REMOTE_PATH ?= /var/cache/files/cache_servidores
@@ -31,24 +34,39 @@ CACHE_SERVERS_LOCAL_PATH ?= docker/var-cache/files/cache_servidores
 CACHE_SERVER_FILES ?= cache_servers_.json cache_servers_ALERTA.json cache_servers_API.json cache_servers_GATEWAY.json cache_servers_HISTORY.json cache_servers_HISTORY2.json cache_servers_HISTORY3.json cache_servers_HISTORYWEB.json cache_servers_MASTER.json cache_servers_MONGODB.json cache_servers_MQTT.json cache_servers_OTHER.json cache_servers_PAQUETES.json cache_servers_PROCESSHIST.json cache_servers_PROCESSMQ.json cache_servers_REDISMQ.json cache_servers_REGION_DATACENTER.json cache_servers_SLAVE.json cache_servers_SLAVEDATOGPS.json cache_servers_STREAMING.json cache_servers_WEBGEO.json cache_servers_WEBSOCK.json cache_servers_WEBSRV.json last_update.txt
 PYTHON ?= python3
 QA_AUTOLOAD_MEMORY_LIMIT ?= 256M
+UID ?= $(shell id -u)
+GID ?= $(shell id -g)
+export QA_SSH_USER QA_SSH_IDENTITY QA_SSH_HOST QA_SSH_PORT QA_SSH_PROXYJUMP QA_SSH_JUMP_HOST QA_SSH_JUMP_PORT SSH_CONFIG SSHUTTLE_REMOTE UID GID
 
-.PHONY: git-help up build down ps config \
-	setup-wizard setup-wizard-dry-run doctor-qa \
-	install-tools install-tools-linux install-tools-mac doctor hosts-print hosts-install \
+.PHONY: help git-help up build down ps config \
+	setup-wizard setup-wizard-dry-run doctor-qa doctor-qa-check ssh-config-qa \
+	install-tools install-tools-linux install-tools-mac install-docker doctor hosts-print hosts-install \
 	app-repos-status app-repos-pull app-repos-pull-dev app-repos-pull-qa \
 	logs-dev logs-dev-apache logs-dev-php logs-dev-cli logs-dev-full \
 	logs-qa logs-qa-apache logs-qa-php logs-qa-cli logs-qa-full logs-qa-fatal \
 	logs-gateway logs-master logs-master-apache logs-master-php logs-master-cli logs-master-full \
 	logs-clear logs-clear-dev logs-clear-qa logs-clear-gateway logs-clear-master \
-	certs certs-install certs-install-linux certs-install-mac redis-config-qa cache-servers-qa cache-autoload-qa setup-qa vpn-qa
+	certs certs-install certs-install-linux certs-install-mac redis-config-qa hosts-config-qa cache-servers-qa cache-autoload-qa setup-qa vpn-qa vpn-qa-start vpn-qa-stop
+
+help:
+	@printf '%s\n' \
+		'make setup-wizard       Instalación guiada de SSH, repositorios, certificados y Docker.' \
+		'make doctor-qa          Aplica las reparaciones locales y verifica QA.' \
+		'make doctor-qa-check    Solo diagnostica, sin modificar la configuración.' \
+		'make ssh-config-qa      Migra QA y conserva la conexión anterior.' \
+		'make setup-qa           Instala herramientas y prepara el entorno automáticamente.' \
+		'make vpn-qa             Abre el túnel para los servidores de QA.' \
+		'make vpn-qa-stop        Detiene el túnel iniciado por el asistente.' \
+		'make hosts-config-qa    Sincroniza los alias internos de QA para Docker.' \
+		'make certs-install      Genera y confía los certificados HTTPS locales.'
 
 git-help:
 	bash "$(PROJECT_ROOT)/bin/git-tools.sh" shell-help
 
-up:
+up: certs
 	docker compose up -d
 
-build:
+build: certs
 	docker compose up -d --build
 
 down:
@@ -61,16 +79,22 @@ config:
 	docker compose config
 
 setup-wizard:
-	@command -v $(PYTHON) >/dev/null 2>&1 || { echo "Falta python3. Instala python3 o ejecuta make install-tools."; exit 1; }
-	$(PYTHON) docker/bin/setup-wizard
+	@command -v $(PYTHON) >/dev/null 2>&1 || $(MAKE) install-tools
+	$(PYTHON) docker/bin/setup-wizard $(SETUP_ARGS)
 
 setup-wizard-dry-run:
 	@command -v $(PYTHON) >/dev/null 2>&1 || { echo "Falta python3. Instala python3 o ejecuta make install-tools."; exit 1; }
-	$(PYTHON) docker/bin/setup-wizard --dry-run
+	$(PYTHON) docker/bin/setup-wizard --dry-run $(SETUP_ARGS)
 
 doctor-qa:
-	@command -v $(PYTHON) >/dev/null 2>&1 || { echo "Falta python3. Instala python3 o ejecuta make install-tools."; exit 1; }
-	$(PYTHON) docker/bin/setup-wizard --doctor-only
+	@command -v $(PYTHON) >/dev/null 2>&1 || $(MAKE) install-tools
+	$(PYTHON) docker/bin/setup-wizard --yes $(SETUP_ARGS)
+
+doctor-qa-check:
+	$(PYTHON) docker/bin/setup-wizard --doctor-only $(SETUP_ARGS)
+
+ssh-config-qa:
+	$(PYTHON) docker/bin/setup-wizard --ssh-only --yes $(SETUP_ARGS)
 
 install-tools:
 	@if [ "$$(uname -s)" = "Darwin" ]; then \
@@ -87,6 +111,9 @@ install-tools-linux:
 
 install-tools-mac:
 	docker/bin/install-tools Darwin
+
+install-docker:
+	docker/bin/install-docker
 
 doctor:
 	@command -v docker >/dev/null 2>&1 || { echo "Falta docker."; exit 1; }
@@ -107,16 +134,7 @@ hosts-print:
 		'127.0.0.1 qa.partners.local'
 
 hosts-install:
-	@if grep -q 'dev.redgps.local' /etc/hosts && grep -q 'qa.redgps.local' /etc/hosts; then \
-		echo "Hosts locales ya estan configurados."; \
-	else \
-		{ \
-			echo ''; \
-			echo '# REDGPS Docker local'; \
-			$(MAKE) --no-print-directory hosts-print; \
-		} | sudo tee -a /etc/hosts >/dev/null; \
-		echo "Hosts locales agregados a /etc/hosts."; \
-	fi
+	$(PYTHON) docker/bin/setup-wizard --hosts-only --yes $(SETUP_ARGS)
 
 app-repos-status:
 	docker/bin/update-app-repos all --status
@@ -192,45 +210,35 @@ certs-install:
 		exit 1; \
 	fi
 
-certs-install-linux:
-	sudo cp docker/apache/certs/redgps-local-dev-ca.crt /usr/local/share/ca-certificates/redgps-local-dev-ca.crt
-	sudo update-ca-certificates
-	@if command -v certutil >/dev/null 2>&1; then \
-		mkdir -p "$$HOME/.pki/nssdb"; \
-		if [ ! -f "$$HOME/.pki/nssdb/cert9.db" ]; then \
-			certutil -N --empty-password -d sql:"$$HOME/.pki/nssdb"; \
-		fi; \
-		certutil -D -d sql:"$$HOME/.pki/nssdb" -n redgps-local-dev-ca >/dev/null 2>&1 || true; \
-		certutil -A -d sql:"$$HOME/.pki/nssdb" -t "C,," -n redgps-local-dev-ca -i docker/apache/certs/redgps-local-dev-ca.crt; \
-		echo "CA local instalada en NSS para navegadores Chromium/Chrome del usuario."; \
-	else \
-		echo "certutil no esta instalado. Chrome/Chromium puede seguir mostrando el certificado en rojo."; \
-		echo "Instala libnss3-tools/nss-tools y vuelve a ejecutar make certs-install-linux."; \
-	fi
+certs-install-linux: certs
+	docker/bin/install-certs Linux
 
-certs-install-mac:
-	sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain docker/apache/certs/redgps-local-dev-ca.crt
+certs-install-mac: certs
+	docker/bin/install-certs Darwin
 
-redis-config-qa:
-	scp -F $(SSH_CONFIG) $(SSHUTTLE_REMOTE):$(REDIS_REMOTE_PATH) $(REDIS_LOCAL_PATH)
+redis-config-qa: ssh-config-qa
+	$(PYTHON) docker/bin/sync-qa-config redis --config "$(SSH_CONFIG)" --remote "$(SSHUTTLE_REMOTE)" --source "$(REDIS_REMOTE_PATH)" --destination "$(REDIS_LOCAL_PATH)"
 
-cache-servers-qa:
-	@mkdir -p "$(CACHE_SERVERS_LOCAL_PATH)"
-	@ssh -F "$(SSH_CONFIG)" "$(SSHUTTLE_REMOTE)" 'cd "$(CACHE_SERVERS_REMOTE_PATH)" && set -- $(CACHE_SERVER_FILES); existing=""; for file do [ -f "$$file" ] && existing="$$existing $$file"; done; if [ -z "$$existing" ]; then echo "No se encontraron archivos cache_servers en $(CACHE_SERVERS_REMOTE_PATH)" >&2; exit 1; fi; tar -cf - $$existing' | tar -C "$(CACHE_SERVERS_LOCAL_PATH)" -xf -
-	@echo "Cache de servidores actualizado en $(CACHE_SERVERS_LOCAL_PATH)."
+hosts-config-qa: ssh-config-qa
+	$(PYTHON) docker/bin/sync-qa-config hosts --config "$(SSH_CONFIG)" --remote "$(SSHUTTLE_REMOTE)" --source /etc/hosts --destination docker-compose.override.yml
+
+cache-servers-qa: ssh-config-qa
+	$(PYTHON) docker/bin/sync-qa-config cache --config "$(SSH_CONFIG)" --remote "$(SSHUTTLE_REMOTE)" --source "$(CACHE_SERVERS_REMOTE_PATH)" --destination "$(CACHE_SERVERS_LOCAL_PATH)" $(CACHE_SERVER_FILES)
 
 cache-autoload-qa:
 	@docker compose exec -T -w /var/www/html/web/redgps/public qa_web php -d memory_limit="$(QA_AUTOLOAD_MEMORY_LIMIT)" -d auto_prepend_file= /home/git/repositorios/docker/bin/generate-qa-autoload
 
 setup-qa:
 	$(MAKE) install-tools
-	$(MAKE) hosts-install
-	$(MAKE) certs
-	$(MAKE) certs-install
-	$(MAKE) redis-config-qa
-	$(MAKE) cache-servers-qa
-	$(MAKE) build
+	$(PYTHON) docker/bin/setup-wizard --yes $(SETUP_ARGS)
 
 vpn-qa:
 	$(if $(findstring SSHUTTLE_ROUTE_ERROR,$(SSHUTTLE_ROUTES) $(SSHUTTLE_JUMP_EXCLUDES)),$(error No se pudieron calcular las rutas o exclusiones SSH de vpn-qa))
-	sshuttle $(SSHUTTLE_FLAGS) -r $(SSHUTTLE_REMOTE) -e "$(SSHUTTLE_SSH_CMD)" -x $(SSHUTTLE_EXCLUDE_REMOTE) $(foreach endpoint,$(SSHUTTLE_JUMP_EXCLUDES),-x $(endpoint)) -x $(SSHUTTLE_LOOPBACK_EXCLUDE) $(SSHUTTLE_ROUTES)
+	$(SSHUTTLE_COMMAND)
+
+vpn-qa-start:
+	$(if $(findstring SSHUTTLE_ROUTE_ERROR,$(SSHUTTLE_ROUTES) $(SSHUTTLE_JUMP_EXCLUDES)),$(error No se pudieron calcular las rutas o exclusiones SSH de vpn-qa))
+	$(PYTHON) docker/bin/vpn-qa-session --pidfile "$(SSHUTTLE_PIDFILE)" start -- $(SSHUTTLE_COMMAND)
+
+vpn-qa-stop:
+	$(PYTHON) docker/bin/vpn-qa-session --pidfile "$(SSHUTTLE_PIDFILE)" stop

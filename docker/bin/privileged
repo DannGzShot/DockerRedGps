@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$EUID" -eq 0 ]]; then
+  exec "$@"
+elif [[ -n "${DISPLAY:-}" && -x /usr/bin/ksshaskpass ]]; then
+  export SUDO_ASKPASS=/usr/bin/ksshaskpass
+  exec sudo -A "$@"
+else
+  exec sudo "$@"
+fi

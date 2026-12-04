@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+privileged="$script_dir/privileged"
+if [[ "$(uname -s)" != Linux ]] || ! command -v apt-get >/dev/null 2>&1; then
+  echo 'Este instalador de Docker admite Ubuntu, Debian y Mint con apt. Instala Docker y Compose con el método de tu sistema.' >&2
+  exit 1
+fi
+"$privileged" apt-get update
+packages=()
+command -v docker >/dev/null 2>&1 || packages+=(docker.io)
+if ! docker compose version >/dev/null 2>&1; then
+  if apt-cache show docker-compose-v2 >/dev/null 2>&1; then
+    packages+=(docker-compose-v2)
+  elif apt-cache show docker-compose-plugin >/dev/null 2>&1; then
+    packages+=(docker-compose-plugin)
+  else
+    echo 'No se encontró Compose v2 en los repositorios configurados.' >&2
+    exit 1
+  fi
+fi
+[[ "${#packages[@]}" -eq 0 ]] || "$privileged" apt-get install -y "${packages[@]}"
+"$privileged" systemctl enable --now docker
+docker compose version

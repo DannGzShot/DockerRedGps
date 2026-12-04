@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+cd "$script_dir/../.."
+system="${1:-$(uname -s)}"
+ca="docker/apache/certs/redgps-local-dev-ca.crt"
+privileged="$script_dir/privileged"
+openssl x509 -in "$ca" -checkend 0 -noout
+
+if [[ "$system" == Darwin ]]; then
+  "$privileged" security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$ca"
+elif [[ "$system" == Linux ]]; then
+  if command -v update-ca-certificates >/dev/null 2>&1; then
+    "$privileged" install -D -m 644 "$ca" /usr/local/share/ca-certificates/redgps-local-dev-ca.crt
+    "$privileged" update-ca-certificates
+  elif command -v update-ca-trust >/dev/null 2>&1; then
+    "$privileged" install -D -m 644 "$ca" /etc/pki/ca-trust/source/anchors/redgps-local-dev-ca.crt
+    "$privileged" update-ca-trust extract
+  else
+    echo 'No hay un gestor de CA compatible en este sistema.' >&2
+    exit 1
+  fi
+  command -v certutil >/dev/null 2>&1 || { echo 'Falta certutil; ejecuta make install-tools y repite make certs-install.' >&2; exit 1; }
+  nss_databases=("$HOME/.pki/nssdb")
+  for database in "$HOME/.local/share/pki/nssdb" "$HOME"/.mozilla/firefox/* "$HOME"/snap/firefox/common/.mozilla/firefox/* "$HOME"/.var/app/org.mozilla.firefox/.mozilla/firefox/*; do
+    [[ ! -f "$database/cert9.db" ]] || nss_databases+=("$database")
+  done
+  for database in "${nss_databases[@]}"; do
+    mkdir -p "$database"
+    [[ -f "$database/cert9.db" ]] || certutil -N --empty-password -d "sql:$database"
+    expected="$(openssl x509 -in "$ca" -noout -fingerprint -sha256)"
+    installed="$(certutil -L -d "sql:$database" -n redgps-local-dev-ca -a 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true)"
+    if [[ "$installed" == "$expected" ]]; then
+      certutil -M -d "sql:$database" -t 'C,,' -n redgps-local-dev-ca
+    else
+      if certutil -L -d "sql:$database" -n redgps-local-dev-ca >/dev/null 2>&1; then
+        certutil -D -d "sql:$database" -n redgps-local-dev-ca
+      fi
+      certutil -A -d "sql:$database" -t 'C,,' -n redgps-local-dev-ca -i "$ca"
+    fi
+    echo "CA instalada en $database"
+  done
+else
+  echo "Sistema no soportado: $system" >&2
+  exit 1
+fi

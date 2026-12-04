@@ -34,6 +34,11 @@ def server_routes(data):
                 route = destination(value)
                 if route:
                     routes.add(route)
+            elif key == "extra_hosts" and isinstance(value, dict):
+                for address in value.values():
+                    route = destination(address)
+                    if route and "/" in route:
+                        routes.add(route)
             elif isinstance(value, (dict, list)):
                 routes.update(server_routes(value))
     elif isinstance(data, list):
@@ -55,7 +60,7 @@ def discover(sources, covered=()):
                 continue
             try:
                 text = file.read_text()
-                if file.suffix == ".json":
+                if file.suffix == ".json" or file.name == "docker-compose.override.yml":
                     routes.update(server_routes(json.loads(text)))
                 else:
                     config = configparser.ConfigParser(interpolation=None)

@@ -10,6 +10,7 @@ openssl_config="${OPENSSL_CONFIG:-docker/apache/dev-redgps-local.openssl.cnf}"
 force="${FORCE:-0}"
 ca_days="${CA_DAYS:-3650}"
 cert_days="${CERT_DAYS:-825}"
+force_ca="${FORCE_CA:-0}"
 
 ca_key="$cert_dir/redgps-local-dev-ca.key"
 ca_crt="$cert_dir/redgps-local-dev-ca.crt"
@@ -30,8 +31,27 @@ fi
 
 mkdir -p "$cert_dir"
 
+matching_key() {
+  [[ "$(openssl pkey -in "$1" -pubout 2>/dev/null | openssl dgst -sha256)" == "$(openssl x509 -in "$2" -pubkey -noout 2>/dev/null | openssl dgst -sha256)" ]]
+}
+
+ca_valid() {
+  [[ -f "$ca_key" && -f "$ca_crt" ]] &&
+    openssl x509 -in "$ca_crt" -checkend 2592000 -noout >/dev/null 2>&1 &&
+    matching_key "$ca_key" "$ca_crt"
+}
+
+server_valid() {
+  [[ -f "$server_key" && -f "$server_crt" ]] || return 1
+  openssl x509 -in "$server_crt" -checkend 2592000 -noout >/dev/null 2>&1 || return 1
+  matching_key "$server_key" "$server_crt" || return 1
+  for host in dev.redgps.local dev.reportes.local dev.partners.local qa.redgps.local qa.reportes.local qa.partners.local; do
+    openssl verify -CAfile "$ca_crt" -verify_hostname "$host" "$server_crt" >/dev/null 2>&1 || return 1
+  done
+}
+
 ca_changed=0
-if [[ "$force" == "1" || ! -f "$ca_key" || ! -f "$ca_crt" ]]; then
+if [[ "$force_ca" == "1" ]] || ! ca_valid; then
   echo "Generando CA local: $ca_crt"
   openssl req \
     -x509 \
@@ -46,7 +66,7 @@ else
   echo "CA local existente: $ca_crt"
 fi
 
-if [[ "$force" == "1" || "$ca_changed" == "1" || ! -f "$server_key" || ! -f "$server_crt" ]]; then
+if [[ "$force" == "1" || "$ca_changed" == "1" ]] || ! server_valid; then
   echo "Generando certificado local: $server_crt"
   rm -f "$server_csr" "$ca_serial"
 
