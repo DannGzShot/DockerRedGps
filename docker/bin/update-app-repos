@@ -49,7 +49,7 @@ update_repo() {
   [[ -e "$repo_path/.git" ]] || { echo "ERROR: $label no es un repositorio independiente." >&2; return 1; }
   git -C "$repo_path" status --short --branch
   [[ "$mode" != "--status" && "$mode" != "status" ]] || return 0
-  local operation operation_path branch
+  local operation operation_path branch remote upstream_remote merge_ref remote_branch
   for operation in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
     operation_path="$(git -C "$repo_path" rev-parse --git-path "$operation")"
     [[ "$operation_path" = /* ]] || operation_path="$repo_path/$operation_path"
@@ -58,13 +58,26 @@ update_repo() {
       return 1
     fi
   done
-  git -C "$repo_path" fetch "${REMOTE:-origin}" || return 1
+  remote="${REMOTE:-origin}"
+  git -C "$repo_path" fetch --prune "$remote" || return 1
   if [[ -n "$(git -C "$repo_path" status --porcelain)" ]]; then
     echo "AVISO: $label tiene trabajo local; se conserva sin hacer pull." >&2
     return 1
   fi
-  branch="$(git -C "$repo_path" symbolic-ref --quiet --short HEAD)" || return 1
-  git -C "$repo_path" pull --ff-only "${REMOTE:-origin}" "$branch"
+  branch="$(git -C "$repo_path" symbolic-ref --quiet --short HEAD)" || { echo "AVISO: $label está en detached HEAD; se conserva sin hacer pull." >&2; return 1; }
+  upstream_remote="$(git -C "$repo_path" config --get "branch.$branch.remote" || true)"
+  merge_ref="$(git -C "$repo_path" config --get "branch.$branch.merge" || true)"
+  if [[ -n "$upstream_remote" && "$upstream_remote" != "$remote" ]]; then
+    echo "AVISO: $label sigue $upstream_remote; se conserva sin cambiar de remoto." >&2
+    return 1
+  fi
+  remote_branch="${merge_ref#refs/heads/}"
+  remote_branch="${remote_branch:-$branch}"
+  if ! git -C "$repo_path" show-ref --verify --quiet "refs/remotes/$remote/$remote_branch"; then
+    echo "AVISO: $label conserva la rama $branch; $remote/$remote_branch no existe. Configura su upstream antes de actualizarla." >&2
+    return 1
+  fi
+  git -C "$repo_path" pull --ff-only "$remote" "$remote_branch"
 }
 
 failed=0

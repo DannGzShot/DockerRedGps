@@ -18,6 +18,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -197,6 +198,7 @@ class Wizard:
         self.step_number = 0
         self.actions_taken: List[str] = []
         self.warnings: List[str] = []
+        self.resolved_warnings: List[str] = []
         self.failures: List[str] = []
         self.git_shell_added: List[Tuple[str, str, str]] = []
         self.git_shell_existing: List[Tuple[str, str, str]] = []
@@ -230,6 +232,11 @@ class Wizard:
     def fail(self, message: str) -> None:
         self.failures.append(message)
         self.say(f"  ERROR: {message}")
+
+    def resolve_warning(self, message: str) -> None:
+        if message in self.warnings:
+            self.warnings.remove(message)
+            self.resolved_warnings.append(message)
 
     def action(self, message: str) -> None:
         self.actions_taken.append(message)
@@ -701,7 +708,8 @@ class Wizard:
                 obsolete["SSH_TUNNEL_EXCLUDE_HOST"] = None
                 obsolete["SSH_TUNNEL_EXCLUDE_PORT"] = None
             if obsolete:
-                self.warn(".env conserva ajustes de la conexión anterior: " + ", ".join(obsolete))
+                warning = ".env conserva ajustes de la conexión anterior: " + ", ".join(obsolete)
+                self.warn(warning)
                 if self.ask("Actualizar los ajustes antiguos de .env y conservar una copia previa?"):
                     backup = env_path.with_name(f".env.redgps-{datetime.now():%Y%m%d-%H%M%S-%f}.bak")
                     shutil.copy2(env_path, backup)
@@ -713,6 +721,9 @@ class Wizard:
                         os.environ.pop(name, None)
                     self.write_text(env_path, content)
                     self.action("Actualizada .env para la conexión actual y las rutas específicas de VPN")
+                    current = self.parse_env()
+                    if all(current.get(name) == value if value is not None else name not in current for name, value in obsolete.items()):
+                        self.resolve_warning(warning)
 
         redis_real = self.rel(self.setting("REDIS_LOCAL_PATH", "docker/php/redisCache.ini"))
         redis_example = self.rel("docker/php/redisCache.ini.example")
@@ -764,50 +775,52 @@ class Wizard:
         key = self.rel("docker/apache/certs/dev.redgps.local.key")
         ca = self.rel("docker/apache/certs/redgps-local-dev-ca.crt")
 
-        valid = cert.is_file() and key.is_file() and ca.is_file()
-        if valid:
-            valid = self.run(["openssl", "x509", "-in", str(cert), "-checkend", "2592000", "-noout"]).returncode == 0
-            valid = valid and self.run(["openssl", "x509", "-in", str(ca), "-checkend", "2592000", "-noout"]).returncode == 0
-            for host in EXPECTED_HOSTS:
-                valid = valid and self.run(["openssl", "verify", "-CAfile", str(ca), "-verify_hostname", host, str(cert)]).returncode == 0
-            public_key = self.run(["openssl", "pkey", "-in", str(key), "-pubout"])
-            cert_key = self.run(["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"])
-            valid = valid and public_key.returncode == 0 and public_key.stdout == cert_key.stdout
-        if valid:
+        if self.local_certs_are_valid(cert, key, ca):
             self.ok("Certificado vigente, llave correcta y SAN válidos para los seis dominios locales")
         else:
-            self.warn("Faltan certificados válidos, están próximos a vencer o no cubren los dominios actuales")
+            warning = "Faltan certificados válidos, están próximos a vencer o no cubren los dominios actuales"
+            self.warn(warning)
             if self.ask("Generar o renovar certificados con make certs conservando la CA válida?"):
-                self.run_make("certs")
+                if self.run_make("certs") and self.local_certs_are_valid(cert, key, ca):
+                    self.resolve_warning(warning)
+                    self.ok("Certificados renovados y verificados para los seis dominios")
 
         if ca.exists():
             if self.ca_is_installed(ca):
                 self.ok("CA local parece instalada en el sistema")
             else:
-                self.warn("La CA local no parece instalada o no pude confirmarlo")
+                warning = "La CA local no parece instalada o no pude confirmarlo"
+                self.warn(warning)
                 if not self.args.skip_sudo and self.ask("Instalar CA local con make certs-install?"):
-                    self.run_make("certs-install", needs_sudo=True)
+                    if self.run_make("certs-install", needs_sudo=True) and self.ca_is_installed(ca):
+                        self.resolve_warning(warning)
+                        self.ok("CA local instalada y verificada en el sistema")
                 elif self.args.skip_sudo:
                     self.info("Ejecuta make certs-install cuando puedas usar sudo.")
             if self.system == "Linux":
                 if self.nss_ca_is_installed(ca):
                     self.ok("CA local parece instalada en NSS para Chrome/Chromium")
                 elif self.command_exists("certutil"):
-                    self.warn("La CA local no aparece en NSS; Chrome/Chromium puede mostrar el certificado en rojo.")
+                    warning = "La CA local no aparece en NSS; Chrome/Chromium puede mostrar el certificado en rojo."
+                    self.warn(warning)
                     if not self.args.skip_sudo and self.ask("Instalar CA en sistema y NSS con make certs-install-linux?"):
-                        self.run_make("certs-install-linux", needs_sudo=True)
+                        if self.run_make("certs-install-linux", needs_sudo=True) and self.nss_ca_is_installed(ca):
+                            self.resolve_warning(warning)
+                            self.ok("CA local instalada y verificada en NSS")
                     elif self.args.skip_sudo:
                         self.info("Ejecuta make certs-install-linux y reinicia el navegador.")
                 else:
-                    self.warn(
+                    warning = (
                         "certutil no esta instalado; si Chrome/Chromium marca el certificado en rojo, "
                         "hace falta instalar herramientas NSS."
                     )
+                    self.warn(warning)
                     if self.args.skip_sudo:
                         self.info("Ejecuta make install-tools y make certs-install-linux cuando puedas usar sudo.")
                     elif self.ask("Instalar herramientas con make install-tools?"):
                         self.run_make("install-tools", needs_sudo=True, show_output=True)
                         if self.command_exists("certutil"):
+                            self.resolve_warning(warning)
                             if self.ask("Instalar CA en sistema y NSS con make certs-install-linux?"):
                                 self.run_make("certs-install-linux", needs_sudo=True)
                         else:
@@ -815,6 +828,19 @@ class Wizard:
                                 "certutil sigue sin estar disponible. Instala libnss3-tools/nss-tools "
                                 "y vuelve a ejecutar make certs-install-linux."
                             )
+
+    def local_certs_are_valid(self, cert: Path, key: Path, ca: Path) -> bool:
+        if not all(path.is_file() for path in (cert, key, ca)):
+            return False
+        for path in (cert, ca):
+            if self.run(["openssl", "x509", "-in", str(path), "-checkend", "2592000", "-noout"]).returncode:
+                return False
+        for host in EXPECTED_HOSTS:
+            if self.run(["openssl", "verify", "-CAfile", str(ca), "-verify_hostname", host, str(cert)]).returncode:
+                return False
+        public_key = self.run(["openssl", "pkey", "-in", str(key), "-pubout"])
+        cert_key = self.run(["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"])
+        return public_key.returncode == 0 and cert_key.returncode == 0 and public_key.stdout == cert_key.stdout
 
     def ca_is_installed(self, ca: Path) -> bool:
         if self.system == "Linux":
@@ -861,6 +887,7 @@ class Wizard:
 
     def check_vhosts_and_htaccess(self) -> None:
         self.step("Revisando VirtualHosts Docker y .htaccess de aplicaciones")
+        protected_envs = set()
         for path in BACKEND_VHOST_FILES:
             target = self.rel(path)
             if not target.exists():
@@ -868,45 +895,41 @@ class Wizard:
                 continue
             content = self.read_text(target)
             if "AllowOverride All" in content:
-                self.warn(f"{path} permite .htaccess de aplicacion en Docker local")
+                warning = f"{path} permite .htaccess de aplicacion en Docker local"
+                self.warn(warning)
                 if self.ask(f"Cambiar AllowOverride All a AllowOverride None en {path}?"):
                     self.write_text(target, content.replace("AllowOverride All", "AllowOverride None"))
                     self.action(f"Actualizado {path} para ignorar .htaccess en Docker local")
+                    content = self.read_text(target)
+                    if "AllowOverride All" not in content:
+                        self.resolve_warning(warning)
             elif "AllowOverride None" in content:
                 self.ok(f"{path} ignora .htaccess en Docker local")
             else:
                 self.warn(f"{path} no contiene AllowOverride explicito")
+            if "AllowOverride None" in content and "AllowOverride All" not in content:
+                protected_envs.add("qa" if ".qa." in path else "dev")
 
-        htaccess_problem_envs = self.scan_app_htaccess()
-        self.info("No se modifican .htaccess de dev/qa directamente. Si estan viejos, se actualizan via git pull.")
-        if "qa" in htaccess_problem_envs and self.ask("Actualizar repos QA con make app-repos-pull-qa?"):
-            if self.run_make("app-repos-pull-qa", show_output=True, timeout=300):
-                after = self.scan_app_htaccess(emit=False)
-                if "qa" in after:
-                    self.warn("QA sigue con .htaccess problematico despues del pull. Revisa branch/upstream/conflictos en qa/partners.")
-                else:
-                    self.ok("Repos QA ya no contienen .htaccess problematico")
-        if "dev" in htaccess_problem_envs and self.ask("Actualizar repos DEV con make app-repos-pull-dev?"):
-            if self.run_make("app-repos-pull-dev", show_output=True, timeout=300):
-                after = self.scan_app_htaccess(emit=False)
-                if "dev" in after:
-                    self.warn("DEV sigue con .htaccess problematico despues del pull. Revisa branch/upstream/conflictos en dev/redgps o dev/partners.")
-                else:
-                    self.ok("Repos DEV ya no contienen .htaccess problematico")
+        self.scan_app_htaccess(protected_envs=protected_envs)
 
-    def scan_app_htaccess(self, *, emit: bool = True) -> set:
+    def scan_app_htaccess(self, *, emit: bool = True, protected_envs=None) -> set:
+        protected_envs = protected_envs or set()
         htaccess_problem_envs = set()
         for path in APP_HTACCESS_FILES:
+            env_name = path.split("/", 1)[0]
             target = self.rel(path)
             if not target.exists():
-                if emit:
+                if emit and env_name not in protected_envs:
                     self.warn(f"No existe {path}")
                 continue
             content = self.read_text(target)
-            if emit and "RewriteEngine" not in content:
+            if emit and "RewriteEngine" not in content and env_name not in protected_envs:
                 self.warn(f"{path} no contiene RewriteEngine")
             if "SetEnvIfNoCase ^(" in content or "Accept-EncodXng" in content:
-                env_name = path.split("/", 1)[0]
+                if env_name in protected_envs:
+                    if emit:
+                        self.info(f"{path} contiene una regla heredada que Docker ignora con AllowOverride None.")
+                    continue
                 if env_name in {"dev", "qa"}:
                     htaccess_problem_envs.add(env_name)
                 if emit:
@@ -938,6 +961,8 @@ class Wizard:
                 self.info("Omitido ajuste de permisos por --skip-sudo.")
             elif self.ask("Ajustar propietario en rutas locales Docker con sudo chown?"):
                 self.chown_local_paths()
+                if not self.find_non_owner(LOCAL_PERMISSION_PATHS, recursive=True, limit=30):
+                    self.resolve_warning("Hay archivos locales Docker que no pertenecen al usuario actual:")
 
         if dataservice_bad:
             self.warn("dataservice no pertenece al usuario actual:")
@@ -947,6 +972,8 @@ class Wizard:
                 self.info("Omitido ajuste de dataservice por --skip-sudo.")
             elif self.ask("Ajustar propietario de dataservice con sudo chown?"):
                 self.chown_paths(["dataservice"], "Permisos ajustados en dataservice")
+                if not self.find_non_owner(["dataservice"], recursive=False, limit=5):
+                    self.resolve_warning("dataservice no pertenece al usuario actual:")
         else:
             self.ok("dataservice tiene propietario esperado")
 
@@ -1132,6 +1159,9 @@ class Wizard:
         values = parse_ssh_config_output(verification.stdout) if verification.returncode == 0 else {}
         if values.get("hostname") == expected["hostname"] and values.get("port") == expected["port"]:
             self.ok(f"dev ahora apunta a {expected['hostname']}:{expected['port']}")
+            for warning in list(self.warnings):
+                if warning.startswith("dev apunta a "):
+                    self.resolve_warning(warning)
         else:
             self.warn("No pude confirmar el alias dev despues de actualizar ~/.ssh/config.")
 
@@ -1229,18 +1259,9 @@ class Wizard:
                 self.fail("No se pudieron recrear los contenedores para aplicar Redis y los alias internos de QA.")
             else:
                 self.action("Contenedores recreados para usar Redis y los alias internos actuales de QA")
-        gateway = self.run(["docker", "compose", "exec", "-T", "web", "nginx", "-t"], timeout=20)
-        if gateway.returncode:
-            self.warn("El gateway no usa la configuración Nginx actual o todavía no está listo.")
-            if self.ask("Recrear el gateway web con el servicio Nginx del Compose actual?"):
-                self.run(["docker", "compose", "up", "-d", "--no-deps", "--force-recreate", "web"], timeout=180)
-        else:
-            self.ok("Sintaxis del gateway Nginx válida")
-        if not (self.args.dry_run or self.args.doctor_only):
-            reload = self.run(["docker", "compose", "exec", "-T", "web", "nginx", "-s", "reload"], timeout=20)
-            if reload.returncode:
-                self.warn("No se pudo recargar el gateway después de revisar los certificados.")
-        self.check_https_gateway()
+        gateway_ready = self.wait_for_gateway()
+        if gateway_ready:
+            self.check_https_gateway()
 
         ps = self.run(["docker", "compose", "ps"], timeout=30)
         if ps.returncode == 0:
@@ -1320,6 +1341,9 @@ class Wizard:
                 else:
                     self.warn("Instalacion QA no confirmada: no se obtuvo respuesta HTTP de /login.")
 
+            if not gateway_ready:
+                self.info("La prueba del backend QA terminó; HTTPS queda pendiente de resolver el arranque del gateway.")
+                return
             result = self.run(
                 [
                     "curl",
@@ -1376,6 +1400,98 @@ class Wizard:
                     report(f"{service} necesita recrearse para aplicar los alias internos de QA.")
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             self.fail(f"No se pudo validar la configuración local de alias: {exc}")
+
+    def wait_for_gateway(self, timeout: int = 30) -> bool:
+        config_path = self.rel("docker/nginx/redgps.gateway.conf")
+        if not config_path.is_file():
+            self.fail("Falta docker/nginx/redgps.gateway.conf; recupera la configuración desde este repositorio.")
+            return False
+        if not self.command_exists("curl"):
+            if not self.ask("Instalar curl con make install-tools para comprobar HTTPS?") or not self.run_make("install-tools", needs_sudo=(self.system == "Linux"), show_output=True) or not self.command_exists("curl"):
+                self.fail("Falta curl para verificar que el gateway atienda HTTPS.")
+                return False
+        self.info("Esperando que el gateway cargue su configuración y atienda HTTPS.")
+        deadline = time.monotonic() + timeout
+        read_only = self.args.dry_run or self.args.doctor_only
+        reloaded = read_only
+        recreated = False
+        expected = self.read_text(config_path)
+        while time.monotonic() < deadline:
+            mounted = self.run(["docker", "compose", "exec", "-T", "web", "cat", "/etc/nginx/conf.d/default.conf"], timeout=3)
+            if mounted.returncode == 0 and mounted.stdout != expected:
+                if not recreated and self.ask("Recrear el gateway para montar la configuración Nginx actual?"):
+                    result = self.run(["docker", "compose", "up", "-d", "--no-deps", "--force-recreate", "web"], timeout=180)
+                    if result.returncode:
+                        self.fail("No se pudo recrear el gateway con la configuración actual.")
+                        return False
+                    recreated = True
+                    reloaded = False
+                    deadline = time.monotonic() + timeout
+                    continue
+                self.fail("El gateway monta una configuración Nginx anterior; ejecuta make doctor-qa para recrearlo.")
+                return False
+            if mounted.returncode == 0:
+                syntax = self.run(["docker", "compose", "exec", "-T", "web", "nginx", "-t"], timeout=3)
+                if syntax.returncode == 0:
+                    if not reloaded:
+                        result = self.run(["docker", "compose", "exec", "-T", "web", "nginx", "-s", "reload"], timeout=3)
+                        reloaded = result.returncode == 0
+                    if reloaded:
+                        result = self.run(["curl", "--silent", "--show-error", "--noproxy", "*", "--max-time", "2", "--cacert", str(self.rel("docker/apache/certs/redgps-local-dev-ca.crt")), "--resolve", "dev.redgps.local:8001:127.0.0.1", "-o", os.devnull, "-w", "%{http_code}", "https://dev.redgps.local:8001/_redgps_gateway_health"], timeout=3)
+                        if result.returncode == 0 and result.stdout.strip() == "204":
+                            self.ok("Gateway Nginx listo: HTTPS responde y usa la configuración actual")
+                            return True
+                elif "[emerg]" in syntax.stderr + syntax.stdout or "test failed" in syntax.stderr + syntax.stdout:
+                    self.fail("La configuración Nginx no es válida; el gateway no puede iniciar.")
+                    self.info(last_line(syntax.stderr or syntax.stdout))
+                    self.report_gateway_failure()
+                    return False
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(1, remaining))
+        self.fail("El gateway no quedó listo para HTTPS; se omiten las pruebas de redirección hasta resolver su arranque.")
+        self.report_gateway_failure()
+        return False
+
+    def report_gateway_failure(self) -> None:
+        result = self.run(["docker", "compose", "logs", "--no-color", "--tail=80", "web"], timeout=15)
+        lines = (result.stdout + "\n" + result.stderr).splitlines()
+        errors = list(dict.fromkeys(line for line in lines if re.search(r"\[emerg\]|bind\(\)|Address already in use|cannot load certificate|Permission denied", line, re.I)))
+        for line in errors[-6:]:
+            self.info(line)
+        if any("bind()" in line or "Address already in use" in line for line in errors):
+            self.warn("Nginx no puede ocupar un puerto del gateway porque otro proceso ya lo usa.")
+        if self.system == "Linux" and self.command_exists("ss"):
+            listeners = self.run(["ss", "-H", "-ltnp", "( sport = :80 or sport = :18080 or sport = :8001 )"], timeout=10)
+            for line in listeners.stdout.splitlines()[:8]:
+                self.info(f"Puerto en escucha: {line}")
+        if self.system == "Linux" and self.command_exists("systemctl"):
+            for service in ("apache2", "nginx", "httpd"):
+                active = self.run(["systemctl", "is-active", service], timeout=5)
+                if active.returncode == 0:
+                    self.info(f"Servicio local activo: {service}. Si ocupa un puerto del proyecto, puedes autorizar su parada con make doctor-qa SETUP_ARGS='--stop-web-service {service}'.")
+
+    def stop_web_service(self) -> None:
+        service = self.args.stop_web_service
+        if not service:
+            return
+        if self.args.dry_run or self.args.doctor_only:
+            self.info(f"Se solicitó detener {service}; el modo de revisión conserva el servicio.")
+            return
+        if self.system != "Linux" or not self.command_exists("systemctl"):
+            self.fail("La parada de un servicio web local requiere Linux con systemd.")
+            return
+        if self.run(["systemctl", "is-active", service], timeout=5).returncode != 0:
+            self.ok(f"El servicio {service} ya está detenido")
+            return
+        if self.args.skip_sudo:
+            self.fail(f"No se puede detener {service} con --skip-sudo.")
+            return
+        result = self.run(self.sudo_cmd(["systemctl", "stop", service]), timeout=60)
+        if result.returncode or self.run(["systemctl", "is-active", service], timeout=5).returncode == 0:
+            self.fail(f"No se pudo detener {service}; sus puertos siguen reservados.")
+        else:
+            self.action(f"Servicio {service} detenido por la opción --stop-web-service")
 
     def check_https_gateway(self) -> None:
         if not self.command_exists("curl"):
@@ -1703,9 +1819,7 @@ echo json_encode(array(
             return
 
         if "SetEnvIfNoCaseHeader name regex could not be compiled" in logs or "Accept-EncodXng" in logs:
-            self.warn("Logs QA muestran .htaccess viejo. Actualiza repos QA con make app-repos-pull-qa.")
-            if self.ask("Ejecutar make app-repos-pull-qa ahora?"):
-                self.run_make("app-repos-pull-qa")
+            self.warn("Logs QA muestran una regla .htaccess heredada; verifica que el contenedor monte el VirtualHost con AllowOverride None.")
         if "NO SE ENCONTRO CACHE" in logs or "NO SE ENCUENTRA CACHE DE SERVIDORES" in logs:
             self.warn("Logs QA muestran cache de servidores faltante. Ejecuta make cache-servers-qa.")
             if self.ask("Ejecutar make cache-servers-qa ahora?"):
@@ -1758,9 +1872,11 @@ echo json_encode(array(
                 if reason:
                     self.say(f"  - No agregado {name}: {reason}")
 
+        if self.resolved_warnings:
+            self.say(f"Avisos reparados y verificados: {len(self.resolved_warnings)}")
         if self.warnings:
             self.say("")
-            self.say("Avisos registrados durante la revisión:")
+            self.say("Avisos pendientes:")
             for warning in self.warnings:
                 self.say(f"  - {warning}")
 
@@ -1802,6 +1918,7 @@ echo json_encode(array(
         self.check_ssh_and_vpn()
         self.check_cache_servers()
         self.ensure_qa_vpn()
+        self.stop_web_service()
         self.check_docker_runtime()
         return self.print_summary()
 
@@ -2081,6 +2198,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--doctor-only", action="store_true", help="Solo diagnostica; equivalente practico a no modificar.")
     parser.add_argument("--yes", action="store_true", help="Acepta automaticamente reparaciones no destructivas.")
     parser.add_argument("--skip-sudo", action="store_true", help="No ejecuta acciones que requieran sudo.")
+    parser.add_argument("--stop-web-service", choices=["apache2", "nginx", "httpd"], help="Autoriza detener este servicio local antes de levantar Docker para liberar los puertos web.")
     parser.add_argument("--strict", action="store_true", help="Devuelve codigo 1 si quedan avisos o errores.")
     parser.add_argument("--ssh-only", action="store_true", help="Configura y comprueba únicamente el acceso SSH a QA.")
     parser.add_argument("--hosts-only", action="store_true", help="Configura únicamente los seis hosts locales.")
